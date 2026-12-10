@@ -968,7 +968,7 @@ fn printSliceFill(
     outer: while (printed < run_len) {
         // If we're soft-wrapping, handle that first so that our cursor
         // is in the row/column that will receive the next codepoint.
-        if (screen.cursor.pending_wrap) try self.printWrap();
+        if (screen.cursor.pending_wrap) try self.printWrap(@intCast(cps[printed]));
 
         // Our right margin depends on where our cursor is now,
         // matching the logic in print().
@@ -1023,7 +1023,7 @@ fn printSliceFill(
                     cursor.page_row.content_cols,
                     @as(u16, @intCast(cursor.x + 1)),
                 );
-                try self.printWrap();
+                try self.printWrap(@intCast(cps[printed]));
                 continue :outer;
             }
         }
@@ -1408,7 +1408,7 @@ pub fn print(self: *Terminal, c: u21) !void {
                         };
 
                         self.writeCell(0, if (row_wrap) .spacer_head else .narrow);
-                        try self.printWrap();
+                        try self.printWrap(c);
                         self.writeCell(prev_cp, .wide);
                         if (prev_grapheme.len > 0) {
                             try self.screens.active.setGraphemes(
@@ -1559,7 +1559,7 @@ pub fn print(self: *Terminal, c: u21) !void {
 
     if (self.screens.active.cursor.pending_wrap) {
         if (self.modes.get(.wraparound)) {
-            try self.printWrap();
+            try self.printWrap(c);
         } else {
             // Match xterm's consumption of a pending wrap.
             self.screens.active.cursor.pending_wrap = false;
@@ -1609,7 +1609,7 @@ pub fn print(self: *Terminal, c: u21) !void {
                 } else {
                     self.writeCell(0, .narrow);
                 }
-                try self.printWrap();
+                try self.printWrap(c);
             }
 
             self.screens.active.cursorMarkDirty();
@@ -1840,7 +1840,7 @@ fn writeCell(
 /// clusters. If the word region contains wide chars or grapheme data, it
 /// returns false so the caller falls back to char wrap (correct, just not
 /// word-broken). This keeps the common case (ASCII text) fast and correct.
-fn printWordWrap(self: *Terminal) !bool {
+fn printWordWrap(self: *Terminal, c: u21) !bool {
     const screen: *Screen = self.screens.active;
     const cursor: *Screen.Cursor = &screen.cursor;
 
@@ -1859,6 +1859,11 @@ fn printWordWrap(self: *Terminal) !bool {
     // (boundary + at least one word char). If the region is too narrow,
     // fall back to char wrap.
     if (right_limit - left < 2) return false;
+
+    // A codepoint that is itself a boundary needs no break: the row already
+    // ends with a whole word, and moving that word down would leave the next
+    // line a word long where the program expects to continue from column zero.
+    if (self.word_wrap_boundaries.contains(c)) return false;
 
     // Get the cells for the current row so we can scan them.
     const page = cursor.page_pin.node.page();
@@ -2056,12 +2061,12 @@ fn printWordWrap(self: *Terminal) !bool {
     return true;
 }
 
-fn printWrap(self: *Terminal) !void {
+fn printWrap(self: *Terminal, c: u21) !void {
     // If word wrap is enabled (and wraparound is on, which is implied —
     // printWrap is only called when wraparound is on), try to break at a
     // word boundary instead of mid-word.
     if (self.modes.get(.word_wrap)) {
-        if (try self.printWordWrap()) return;
+        if (try self.printWordWrap(c)) return;
     }
 
     // We only mark that we soft-wrapped if we're at the edge of our
@@ -5996,19 +6001,61 @@ test "Terminal: word wrap respects left/right margins" {
     // Writable region cols 2-7 (0-indexed): 6 wide.
     t.setLeftAndRightMargin(3, 8);
 
-    // Print "aa bbb cc" starting at the left margin. "aa " fills cols 2-4,
-    // "bbb" would overflow, so word wrap moves it to the next row — which
-    // must start at the left margin (col 2), not column 0.
+    // Print "aa bbb cc" starting at the left margin. "aa " fills cols 2-4 and
+    // "bbb" fills 5-7, so the following space finds the region full: the row
+    // already ends with a whole word, so that space wraps instead of moving
+    // "bbb" down, and the next row starts at the left margin (col 2), not
+    // column 0.
     t.setCursorPos(1, 3);
     try t.printString("aa bbb cc");
 
-    // Row 0 keeps "aa " at cols 2-4.
+    // Row 0 keeps "aa bbb" at cols 2-7.
     const r0c2 = t.screens.active.pages.getCell(.{ .screen = .{ .x = 2, .y = 0 } }).?;
     try testing.expectEqual(@as(u21, 'a'), r0c2.cell.content.codepoint.data);
+    const r0c7 = t.screens.active.pages.getCell(.{ .screen = .{ .x = 7, .y = 0 } }).?;
+    try testing.expectEqual(@as(u21, 'b'), r0c7.cell.content.codepoint.data);
 
-    // The moved "bbb" starts at the left margin (col 2) on row 1.
+    // The wrapped space and "cc" start at the left margin (col 2) on row 1.
     const r1c2 = t.screens.active.pages.getCell(.{ .screen = .{ .x = 2, .y = 1 } }).?;
-    try testing.expectEqual(@as(u21, 'b'), r1c2.cell.content.codepoint.data);
+    try testing.expectEqual(@as(u21, ' '), r1c2.cell.content.codepoint.data);
+    const r1c3 = t.screens.active.pages.getCell(.{ .screen = .{ .x = 3, .y = 1 } }).?;
+    try testing.expectEqual(@as(u21, 'c'), r1c3.cell.content.codepoint.data);
+}
+
+test "Terminal: word wrap at the margin leaves the word for a line editor" {
+    var t = try init(testing.io, testing.allocator, .{ .rows = 5, .cols = 13 });
+    defer t.deinit(testing.allocator);
+
+    // A VT stream, so the mode reaches the page list's boundary set the same
+    // way a program's escape sequence does.
+    var stream = t.vtStream();
+    defer stream.deinit();
+    stream.nextSlice("\x1b[?2049h");
+
+    // A line editor that reaches the right margin writes the character, a space
+    // to force the wrap, and a carriage return to come back to column zero —
+    // zsh sends exactly this. The space is a boundary, so the row already ends
+    // with a whole word: it wraps plainly rather than moving "abcdefghij" down,
+    // which would leave the editor rewriting a row that already holds the word.
+    stream.nextSlice(":; abcdefghij \r");
+
+    const r0c3 = t.screens.active.pages.getCell(.{ .screen = .{ .x = 3, .y = 0 } }).?;
+    try testing.expectEqual(@as(u21, 'a'), r0c3.cell.content.codepoint.data);
+    const r0c12 = t.screens.active.pages.getCell(.{ .screen = .{ .x = 12, .y = 0 } }).?;
+    try testing.expectEqual(@as(u21, 'j'), r0c12.cell.content.codepoint.data);
+    // The carriage return left the cursor at column zero of the next row.
+    try testing.expectEqual(@as(usize, 0), t.screens.active.cursor.x);
+    try testing.expectEqual(@as(usize, 1), t.screens.active.cursor.y);
+
+    // What the editor writes next lands beside the word, not on top of it.
+    stream.nextSlice("kl");
+    const r1c0 = t.screens.active.pages.getCell(.{ .screen = .{ .x = 0, .y = 1 } }).?;
+    try testing.expectEqual(@as(u21, 'k'), r1c0.cell.content.codepoint.data);
+    const r1c1 = t.screens.active.pages.getCell(.{ .screen = .{ .x = 1, .y = 1 } }).?;
+    try testing.expectEqual(@as(u21, 'l'), r1c1.cell.content.codepoint.data);
+    // And the word on the row above is untouched.
+    const r0c3_after = t.screens.active.pages.getCell(.{ .screen = .{ .x = 3, .y = 0 } }).?;
+    try testing.expectEqual(@as(u21, 'a'), r0c3_after.cell.content.codepoint.data);
 }
 
 test "Terminal: word wrap with insert mode does not crash" {
