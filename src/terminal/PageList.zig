@@ -2738,9 +2738,13 @@ const ReflowCursor = struct {
         list: *PageList,
         cap: Capacity,
     ) Allocator.Error!void {
-        // Remember our new row count so we can restore it
-        // after reinitializing our cursor on the new page.
+        // Remember the state that outlives the page: the row count, and the
+        // word-wrap option the reflow was started with. `init` resets every
+        // field, so anything the caller configured has to be carried across by
+        // hand — losing `word_wrap` here made the first page of a reflow wrap at
+        // word boundaries and every page after it wrap mid-word.
         const new_rows = self.new_rows;
+        const word_wrap_mode = self.word_wrap;
 
         const node = try list.createPage(.{ .cap = cap });
         errdefer comptime unreachable;
@@ -2749,6 +2753,7 @@ const ReflowCursor = struct {
 
         self.* = .init(node);
         self.new_rows = new_rows;
+        self.word_wrap = word_wrap_mode;
     }
 
     /// Performs `cursorScroll` or `cursorNewPage` as necessary

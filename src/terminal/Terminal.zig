@@ -6058,6 +6058,44 @@ test "Terminal: word wrap at the margin leaves the word for a line editor" {
     try testing.expectEqual(@as(u21, 'a'), r0c3_after.cell.content.codepoint.data);
 }
 
+test "Terminal: narrow reflow word-wraps every page it writes" {
+    var t = try init(testing.io, testing.allocator, .{ .rows = 12, .cols = 100 });
+    defer t.deinit(testing.allocator);
+
+    var stream = t.vtStream();
+    defer stream.deinit();
+    stream.nextSlice("\x1b[?7h\x1b[?2049h");
+    var buf: [512]u8 = undefined;
+    for (0..300) |i| {
+        const line = try std.fmt.bufPrint(
+            &buf,
+            "[local] <joshu>: but I do not assume that the US Government knows when I " ++
+                "last pooped, in part because I think that they fired the person whose " ++
+                "job it was to know where everyone pooped {d:0>3}\r\n",
+            .{i},
+        );
+        stream.nextSlice(line);
+    }
+
+    // Narrower, so every reflowed row has to be broken again. The text needs
+    // more than one page of the destination, which is what puts the cursor
+    // through `cursorNewPage` in the middle of the reflow.
+    try t.resize(testing.allocator, .{ .cols = 84, .rows = 12 });
+
+    var char_wrapped: usize = 0;
+    var rows: usize = 0;
+    var it = t.screens.active.pages.rowIterator(.right_down, .{ .screen = .{} }, null);
+    while (it.next()) |pin| {
+        rows += 1;
+        const row = pin.node.page().getRow(pin.y);
+        // A word-wrapped row stops short of the margin; a row that filled the
+        // margin was cut through a word.
+        if (row.content_cols == 84 and !row.word_wrap) char_wrapped += 1;
+    }
+    try testing.expect(rows > 550);
+    try testing.expectEqual(@as(usize, 0), char_wrapped);
+}
+
 test "Terminal: word wrap with insert mode does not crash" {
     var t = try init(testing.io, testing.allocator, .{ .cols = 10, .rows = 5 });
     defer t.deinit(testing.allocator);
