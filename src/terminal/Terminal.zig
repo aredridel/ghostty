@@ -6201,6 +6201,36 @@ test "Terminal: word wrap resize narrow re-breaks long line" {
     try testing.expect(std.mem.indexOf(u8, str, "[panth\nalassa]") == null);
 }
 
+test "Terminal: word wrap keeps prose beside a hyperlinked url" {
+    // A chat client wraps its links in OSC 8. The linked cells carry
+    // page-local hyperlink state, which a reflow cannot re-create from a
+    // codepoint, so the row used to fall back to a character break and split
+    // the prose beside the link. The link also grows the destination page's
+    // hyperlink set, which is what used to reset the reflow's word-wrap mode
+    // halfway through.
+    var t = try init(testing.io, testing.allocator, .{ .cols = 100, .rows = 12 });
+    defer t.deinit(testing.allocator);
+
+    t.modes.set(.word_wrap, true);
+
+    const url = "https://f000.backblazeb2.com/file/sleeping-panda/a46498c11908f282/image.png";
+    for (0..40) |i| {
+        var buf: [640]u8 = undefined;
+        const line = try std.fmt.bufPrint(&buf, "[chan/#x] <joshu>: if you're seriously wondering about that house, see \x1b]8;;{s}\x1b\\{s}\x1b]8;;\x1b\\ {d}\r\n", .{ url, url, i });
+        var stream = t.vtStream();
+        stream.nextSlice(line);
+    }
+
+    try t.resize(testing.allocator, .{ .cols = 84, .rows = 12 });
+
+    const str = try t.plainString(testing.allocator);
+    defer testing.allocator.free(str);
+
+    try testing.expect(std.mem.indexOf(u8, str, "wonderin\n") == null);
+    try testing.expect(std.mem.indexOf(u8, str, "wondering") != null);
+    try testing.expect(std.mem.indexOf(u8, str, "seriousl\ny") == null);
+}
+
 test "Terminal: word wrap beyond 256 columns" {
     const alloc = testing.allocator;
     var t = try init(testing.io, alloc, .{ .cols = 300, .rows = 5 });

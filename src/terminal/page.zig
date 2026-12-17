@@ -1499,7 +1499,7 @@ pub const Page = struct {
     /// Move the hyperlink from one cell to another. This can't fail
     /// because we avoid any allocations since we're just moving data.
     /// Destination must NOT have a hyperlink.
-    inline fn moveHyperlink(self: *Page, src: *Cell, dst: *Cell) void {
+    pub inline fn moveHyperlink(self: *Page, src: *Cell, dst: *Cell) void {
         assert(src.hyperlink);
         assert(!dst.hyperlink);
 

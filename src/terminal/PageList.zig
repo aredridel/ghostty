@@ -2634,6 +2634,10 @@ const ReflowCursor = struct {
         const old_x = self.x;
         const old_y = self.y;
         const old_total_rows = self.total_rows;
+        // `init` resets every field, so the reflow options have to cross the
+        // reallocation by hand, the same way `cursorNewPage` carries them.
+        const old_word_wrap = self.word_wrap;
+        const old_new_rows = self.new_rows;
 
         const node = node: {
             // Pause integrity checks because the total row count won't
@@ -2652,6 +2656,8 @@ const ReflowCursor = struct {
         self.* = .init(node);
         self.cursorAbsolute(old_x, old_y);
         self.total_rows = old_total_rows;
+        self.word_wrap = old_word_wrap;
+        self.new_rows = old_new_rows;
     }
 
     /// True if the string allocator of the current page can fit the
@@ -2898,14 +2904,22 @@ const ReflowCursor = struct {
             return true;
         }
 
-        // For v1, verify the word region contains only simple cells: narrow,
-        // no grapheme data, no hyperlinks. Styled cells are handled below by
-        // capturing the full style object and re-interning it into the
-        // destination page (which may be different after cursorScrollOrNewPage).
+        // Cells that carry managed content — wide pairs, grapheme clusters,
+        // hyperlinks — cannot be re-created from a codepoint and a style: their
+        // references are page-local maps keyed by cell offset. They can still
+        // be moved as they are while the new row stays on the same page, which
+        // is what a wrapped URL in ordinary prose needs. On a page boundary
+        // they fall back to a character break.
+        var managed = false;
         for (cells[word_start .. word_start + word_len]) |*cell| {
-            if (cell.wide != .narrow) return false;
-            if (cell.hasGrapheme()) return false;
-            if (cell.hyperlink) return false;
+            if (cell.wide != .narrow or cell.hasGrapheme() or cell.hyperlink) {
+                managed = true;
+                break;
+            }
+        }
+        if (managed) {
+            if (self.bottom()) return false;
+            return try self.reflowWordBreakMoveCells(list, cap, src_row, word_start);
         }
 
         // Save the word cells (codepoint + style object). We capture the full
@@ -3022,6 +3036,89 @@ const ReflowCursor = struct {
         self.pending_wrap = (self.x >= cols - 1);
 
         // The moved word is the new row's content.
+        self.noteContentWritten();
+
+        return true;
+    }
+
+    /// Move a word region that holds cells the plain path cannot re-create
+    /// (wide cells, grapheme clusters, hyperlinks) onto the next row.
+    ///
+    /// The caller guarantees the new row is on the same page, where the
+    /// style ids, the grapheme map and the hyperlink map stay valid: the cells
+    /// are copied as packed values and their map entries move with them. No
+    /// allocation happens here, so nothing can move the page underneath.
+    fn reflowWordBreakMoveCells(
+        self: *ReflowCursor,
+        list: *PageList,
+        cap: pagepkg.Capacity,
+        src_row: *const Row,
+        word_start: usize,
+    ) Allocator.Error!bool {
+        const page = self.page;
+        const cols = page.size.cols;
+        const word_len = cols - word_start;
+
+        const old_node = self.node;
+        const old_y = self.y;
+        const old_row = self.page_row;
+        const old_cells = old_row.cells.ptr(page.memory)[0..cols];
+
+        // End the current row at the boundary and start the next row.
+        old_row.content_cols = @intCast(word_start);
+        old_row.wrap = true;
+        old_row.word_wrap = true;
+
+        try self.cursorScrollOrNewPage(list, cap);
+        self.copyRowMetadata(src_row);
+        self.page_row.wrap_continuation = true;
+
+        const new_cells = self.page_row.cells.ptr(page.memory)[0..cols];
+        for (0..word_len) |i| {
+            const src = &old_cells[word_start + i];
+            const dst = &new_cells[i];
+            const grapheme = src.hasGrapheme();
+            const link = src.hyperlink;
+            const saved = src.*;
+            // Each move asserts the destination has none of its own, so they
+            // run before the packed cell is copied over it.
+            if (grapheme) page.moveGrapheme(src, dst);
+            if (link) page.moveHyperlink(src, dst);
+            dst.* = saved;
+            src.* = .{};
+            // The row flags are only ever cleared by the update helpers, so
+            // the new row has to be told what it now holds.
+            if (grapheme) self.page_row.grapheme = true;
+            if (link) self.page_row.hyperlink = true;
+            if (dst.style_id != stylepkg.default_id) self.page_row.styled = true;
+        }
+        page.updateRowGraphemeFlag(old_row);
+        page.updateRowHyperlinkFlag(old_row);
+        page.updateRowGraphemeFlag(self.page_row);
+        page.updateRowHyperlinkFlag(self.page_row);
+
+        // Tracked pins that pointed into the moved region follow it.
+        {
+            const new_node = self.node;
+            const new_y = self.y;
+            const pin_keys = list.tracked_pins.keys();
+            for (pin_keys) |p| {
+                if (p.node == old_node and
+                    p.y == old_y and
+                    p.x >= word_start and
+                    p.x < cols)
+                {
+                    p.node = new_node;
+                    p.y = new_y;
+                    p.x = @intCast(@as(usize, p.x) - word_start);
+                }
+            }
+        }
+
+        // Position the cursor after the moved word.
+        self.x = @intCast(word_len);
+        self.page_cell = &new_cells[@min(self.x, cols - 1)];
+        self.pending_wrap = (self.x >= cols - 1);
         self.noteContentWritten();
 
         return true;
