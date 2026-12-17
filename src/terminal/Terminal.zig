@@ -3989,6 +3989,124 @@ pub fn eraseLogicalLine(
     cursor.pending_wrap = false;
 }
 
+/// Move the cursor to a 1-based display-cell offset within the soft-wrapped
+/// logical line that contains it. Backs the Ghostty-private `CSI > Pn $ G`:
+/// the program supplies the linear cell offset it would give HPA on an
+/// unwrapped line, and the terminal resolves the physical row and column
+/// under its own word-wrap layout.
+pub fn setLogicalCol(self: *Terminal, col_req: usize) void {
+    const first = self.logicalLineFirst(@intCast(self.screens.active.cursor.y));
+    self.setCursorInLogicalLine(first, col_req);
+}
+
+/// Move the cursor into the logical line `row_req` counted from the bottom
+/// of the screen (1 = the logical line containing the bottom row of the
+/// scrolling region) at the 1-based display-cell offset `col_req` within it.
+/// Backs the Ghostty-private `CSI > Pr ; Pc $ H`.
+pub fn setLogicalPos(self: *Terminal, row_req: usize, col_req: usize) void {
+    const top = self.scrolling_region.top;
+    const bottom = self.scrolling_region.bottom;
+    const want: usize = if (row_req == 0) 1 else row_req;
+
+    // Start at the logical line containing the bottom row and walk upward
+    // one logical line at a time until the requested line or the top.
+    var first = self.logicalLineFirst(@intCast(bottom));
+    var line_index: usize = 1;
+    while (line_index < want and first > top) {
+        first = self.logicalLineFirst(first - 1);
+        line_index += 1;
+    }
+
+    self.setCursorInLogicalLine(first, col_req);
+}
+
+/// The first row of the soft-wrapped logical line containing screen row `y`.
+fn logicalLineFirst(self: *Terminal, y: size.CellCountInt) size.CellCountInt {
+    const top = self.scrolling_region.top;
+    var first: size.CellCountInt = y;
+    while (first > top) {
+        const above = self.pinAtScreenRow(first - 1) orelse break;
+        if (!above.rowAndCell().row.wrap) break;
+        first -= 1;
+    }
+    return first;
+}
+
+/// A pin on screen row `y` at the cursor's column, or null when that row is
+/// outside the screen.
+fn pinAtScreenRow(self: *Terminal, y: size.CellCountInt) ?PageList.Pin {
+    const cursor = &self.screens.active.cursor;
+    if (y == cursor.y) return cursor.page_pin.*;
+    if (y < cursor.y) return cursor.page_pin.up(@intCast(cursor.y - y));
+    return cursor.page_pin.down(@intCast(y - cursor.y));
+}
+
+/// Position the cursor at the 1-based display-cell offset `col_req` within
+/// the logical line whose first row is `first`. The offset counts cells,
+/// not bytes, across the row breaks the terminal chose (including DEC 2049
+/// word-wrap breaks); 0 or 1 is the first cell.
+fn setCursorInLogicalLine(
+    self: *Terminal,
+    first: size.CellCountInt,
+    col_req: usize,
+) void {
+    const screen = self.screens.active;
+    const cursor = &screen.cursor;
+    const bottom = self.scrolling_region.bottom;
+    const left: usize = self.scrolling_region.left;
+    const width: usize = @min(@as(usize, self.scrolling_region.right), @as(usize, self.cols - 1)) - left + 1;
+
+    // Find the logical line's last row so an offset past the final row's
+    // content stays on the line instead of running into the next one.
+    var last: size.CellCountInt = first;
+    while (last < bottom) {
+        const here = self.pinAtScreenRow(last) orelse break;
+        if (!here.rowAndCell().row.wrap) break;
+        last += 1;
+    }
+
+    var remaining: usize = if (col_req == 0) 0 else col_req - 1;
+    var target_y: size.CellCountInt = first;
+    var col: usize = 0;
+    while (true) {
+        const row = self.pinAtScreenRow(target_y).?.rowAndCell().row;
+        const content: usize = @min(@as(usize, row.content_cols), width);
+        if (target_y >= last) {
+            // The final row absorbs any offset at or past its content.
+            col = @min(remaining, width);
+            break;
+        }
+        if (remaining < content) {
+            col = remaining;
+            break;
+        }
+        remaining -= content;
+        target_y += 1;
+    }
+
+    // An insertion point past the last cell of a full row is the pending
+    // wrap position: the next printable character wraps to the following
+    // row rather than overwriting the cell.
+    if (col >= width) {
+        screen.cursorAbsolute(@intCast(left + width - 1), target_y);
+        cursor.pending_wrap = true;
+        return;
+    }
+
+    var x_off = col;
+    // A wide cell covers two columns; its spacer tail has no cursor
+    // position of its own, so an offset landing on it resolves to the head.
+    if (x_off > 0) {
+        const pin = self.pinAtScreenRow(target_y).?;
+        const cells = pin.cells(.all);
+        if (left + x_off < cells.len and cells[left + x_off].wide == .spacer_tail) {
+            x_off -= 1;
+        }
+    }
+    screen.cursorAbsolute(@intCast(left + x_off), target_y);
+    cursor.pending_wrap = false;
+}
+
 /// Erase the display.
 pub fn eraseDisplay(
     self: *Terminal,
@@ -15239,6 +15357,117 @@ test "Terminal: eraseLogicalLine covers word-wrapped rows" {
             try testing.expect(!got.row.word_wrap);
         }
     }
+}
+
+test "Terminal: logical HPA resolves a word-wrapped line" {
+    const alloc = testing.allocator;
+    const io_impl = testing.io;
+    var t = try init(io_impl, alloc, .{ .rows = 5, .cols = 13 });
+    defer t.deinit(alloc);
+
+    // "P> hello" on row 0, "world" moved to row 1 by word wrap.
+    var stream = t.vtStream();
+    defer stream.deinit();
+    stream.nextSlice("\x1b[?2049h");
+    stream.nextSlice("P> hello world");
+    try testing.expectEqual(@as(size.CellCountInt, 5), t.screens.active.cursor.x);
+    try testing.expectEqual(@as(size.CellCountInt, 1), t.screens.active.cursor.y);
+
+    // 1-based display-cell offset within the logical line.
+    stream.nextSlice("\x1b[>4$G");
+    try testing.expectEqual(@as(size.CellCountInt, 3), t.screens.active.cursor.x);
+    try testing.expectEqual(@as(size.CellCountInt, 0), t.screens.active.cursor.y);
+
+    // The first cell the word-wrap moved onto the second row.
+    stream.nextSlice("\x1b[>10$G");
+    try testing.expectEqual(@as(size.CellCountInt, 0), t.screens.active.cursor.x);
+    try testing.expectEqual(@as(size.CellCountInt, 1), t.screens.active.cursor.y);
+
+    stream.nextSlice("\x1b[>14$G");
+    try testing.expectEqual(@as(size.CellCountInt, 4), t.screens.active.cursor.x);
+    try testing.expectEqual(@as(size.CellCountInt, 1), t.screens.active.cursor.y);
+
+    // Past the end of the content stays on the line.
+    stream.nextSlice("\x1b[>16$G");
+    try testing.expectEqual(@as(size.CellCountInt, 6), t.screens.active.cursor.x);
+    try testing.expectEqual(@as(size.CellCountInt, 1), t.screens.active.cursor.y);
+    try testing.expect(!t.screens.active.cursor.pending_wrap);
+
+    stream.nextSlice("\x1b[>1$G");
+    try testing.expectEqual(@as(size.CellCountInt, 0), t.screens.active.cursor.x);
+    try testing.expectEqual(@as(size.CellCountInt, 0), t.screens.active.cursor.y);
+}
+
+test "Terminal: logical HPA on a full row is the pending wrap position" {
+    const alloc = testing.allocator;
+    const io_impl = testing.io;
+    var t = try init(io_impl, alloc, .{ .rows = 3, .cols = 5 });
+    defer t.deinit(alloc);
+
+    var stream = t.vtStream();
+    defer stream.deinit();
+    stream.nextSlice("01234");
+
+    // One past the last cell of a full row: the next character wraps.
+    stream.nextSlice("\x1b[>6$G");
+    try testing.expectEqual(@as(size.CellCountInt, 4), t.screens.active.cursor.x);
+    try testing.expect(t.screens.active.cursor.pending_wrap);
+
+    stream.nextSlice("X");
+    try testing.expectEqual(@as(size.CellCountInt, 1), t.screens.active.cursor.x);
+    try testing.expectEqual(@as(size.CellCountInt, 1), t.screens.active.cursor.y);
+}
+
+test "Terminal: logical CUP counts logical lines from the bottom" {
+    const alloc = testing.allocator;
+    const io_impl = testing.io;
+    var t = try init(io_impl, alloc, .{ .rows = 5, .cols = 13 });
+    defer t.deinit(alloc);
+
+    var stream = t.vtStream();
+    defer stream.deinit();
+    stream.nextSlice("one\r\ntwo\r\nthree\r\nfour\r\nfive");
+
+    // Line 1 from the bottom is the bottom row's logical line.
+    stream.nextSlice("\x1b[>1;4$H");
+    try testing.expectEqual(@as(size.CellCountInt, 3), t.screens.active.cursor.x);
+    try testing.expectEqual(@as(size.CellCountInt, 4), t.screens.active.cursor.y);
+
+    stream.nextSlice("\x1b[>2;1$H");
+    try testing.expectEqual(@as(size.CellCountInt, 0), t.screens.active.cursor.x);
+    try testing.expectEqual(@as(size.CellCountInt, 3), t.screens.active.cursor.y);
+
+    // Past the top of the screen stays on the topmost logical line.
+    stream.nextSlice("\x1b[>9;1$H");
+    try testing.expectEqual(@as(size.CellCountInt, 0), t.screens.active.cursor.x);
+    try testing.expectEqual(@as(size.CellCountInt, 0), t.screens.active.cursor.y);
+}
+
+test "Terminal: logical CUP treats a word-wrapped block as one line" {
+    const alloc = testing.allocator;
+    const io_impl = testing.io;
+    var t = try init(io_impl, alloc, .{ .rows = 4, .cols = 5 });
+    defer t.deinit(alloc);
+
+    var stream = t.vtStream();
+    defer stream.deinit();
+    stream.nextSlice("\x1b[?2049h");
+    stream.nextSlice("ab\r\ncd\r\nAB CDE");
+    try testing.expectEqual(@as(size.CellCountInt, 3), t.screens.active.cursor.x);
+    try testing.expectEqual(@as(size.CellCountInt, 3), t.screens.active.cursor.y);
+
+    // Rows 2 and 3 are one logical line: "AB " then "CDE".
+    stream.nextSlice("\x1b[>1;1$H");
+    try testing.expectEqual(@as(size.CellCountInt, 0), t.screens.active.cursor.x);
+    try testing.expectEqual(@as(size.CellCountInt, 2), t.screens.active.cursor.y);
+
+    stream.nextSlice("\x1b[>1;4$H");
+    try testing.expectEqual(@as(size.CellCountInt, 0), t.screens.active.cursor.x);
+    try testing.expectEqual(@as(size.CellCountInt, 3), t.screens.active.cursor.y);
+
+    stream.nextSlice("\x1b[>1;6$H");
+    try testing.expectEqual(@as(size.CellCountInt, 2), t.screens.active.cursor.x);
+    try testing.expectEqual(@as(size.CellCountInt, 3), t.screens.active.cursor.y);
 }
 
 test "Terminal: eraseLine right preserves background sgr" {

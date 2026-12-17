@@ -55,6 +55,12 @@ pub const Action = union(Key) {
     cursor_col_relative: CursorMovement,
     cursor_row_relative: CursorMovement,
     cursor_pos: CursorPos,
+    /// Move to a 1-based display-cell offset within the current
+    /// soft-wrapped logical line (Ghostty-private CSI > Pn $ G).
+    logical_cursor_col: CursorMovement,
+    /// Move to a logical line counted from the bottom of the screen and a
+    /// 1-based display-cell offset within it (Ghostty-private CSI > Pr ; Pc $ H).
+    logical_cursor_pos: CursorPos,
     cursor_style: ansi.CursorStyle,
     erase_display_below: bool,
     erase_display_above: bool,
@@ -166,6 +172,8 @@ pub const Action = union(Key) {
             "cursor_col_relative",
             "cursor_row_relative",
             "cursor_pos",
+            "logical_cursor_col",
+            "logical_cursor_pos",
             "cursor_style",
             "erase_display_below",
             "erase_display_above",
@@ -1626,7 +1634,27 @@ pub fn Stream(comptime H: type) type {
 
                 // HPA - Cursor Horizontal Position Absolute
                 // TODO: test
-                'G', '`' => switch (input.intermediates.len) {
+                'G', '`' => if (input.intermediates.len == 2 and
+                    input.intermediates[0] == '>' and
+                    input.intermediates[1] == '$')
+                {
+                    // Ghostty-private: move the cursor to a 1-based display
+                    // cell offset within the soft-wrapped logical line that
+                    // contains it. The program supplies the linear offset it
+                    // would give HPA on an unwrapped line; the terminal
+                    // resolves the row and column under its own wrapping.
+                    self.handler.vt(.logical_cursor_col, .{
+                        .value = switch (input.params.len) {
+                            0 => 1,
+                            1 => input.params[0],
+                            else => {
+                                @branchHint(.unlikely);
+                                log.warn("invalid logical HPA command: {f}", .{input});
+                                return;
+                            },
+                        },
+                    });
+                } else switch (input.intermediates.len) {
                     0 => self.handler.vt(.cursor_col, .{
                         .value = switch (input.params.len) {
                             0 => 1,
@@ -1649,6 +1677,27 @@ pub fn Stream(comptime H: type) type {
                 // TODO: test
                 'H', 'f' => {
                     @branchHint(.likely);
+                    if (input.intermediates.len == 2 and
+                        input.intermediates[0] == '>' and
+                        input.intermediates[1] == '$')
+                    {
+                        // Ghostty-private: move the cursor into the logical
+                        // line `row` counted from the bottom of the screen
+                        // (1 = the logical line containing the bottom row)
+                        // at the 1-based display-cell offset `col` within it.
+                        const pos: streampkg.Action.CursorPos = switch (input.params.len) {
+                            0 => .{ .row = 1, .col = 1 },
+                            1 => .{ .row = input.params[0], .col = 1 },
+                            2 => .{ .row = input.params[0], .col = input.params[1] },
+                            else => {
+                                @branchHint(.unlikely);
+                                log.warn("invalid logical CUP command: {f}", .{input});
+                                return;
+                            },
+                        };
+                        self.handler.vt(.logical_cursor_pos, pos);
+                        return;
+                    }
                     switch (input.intermediates.len) {
                         0 => {
                             const pos: streampkg.Action.CursorPos = switch (input.params.len) {

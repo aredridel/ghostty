@@ -243,6 +243,8 @@ pub const StreamHandler = struct {
                 @branchHint(.likely);
                 self.terminal.setCursorPos(value.row, value.col);
             },
+            .logical_cursor_col => self.terminal.setLogicalCol(value.value),
+            .logical_cursor_pos => self.terminal.setLogicalPos(value.row, value.col),
             .cursor_col => self.terminal.setCursorCol(value.value),
             .cursor_row => self.terminal.setCursorRow(value.value),
             .cursor_col_relative => self.terminal.cursorColRelative(value.value),
