@@ -25,8 +25,14 @@ const io = @import("io.zig");
 pub const magic = "GHOSTSNP";
 
 /// The complete compatibility boundary for snapshot layout and behavior.
-/// Version 1 readers require this value to match exactly.
-pub const version: u16 = 1;
+/// Readers require this value to match exactly.
+///
+/// The high bit marks a private format: upstream Ghostty uses version 1 with
+/// three-byte page row headers, while this fork's extended rows carry content
+/// columns and a word-wrap flag in a five-byte header. Advertising a private
+/// version makes an upstream decoder reject the stream as an unsupported
+/// version instead of mis-framing the extended rows.
+pub const version: u16 = 0x8001;
 
 /// Number of bytes in the fixed envelope: magic followed by version.
 pub const encoded_len = computeLen();

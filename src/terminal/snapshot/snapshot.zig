@@ -1359,7 +1359,7 @@ test "complete snapshot rejects ordering and invalid markers" {
     defer t.deinit(testing.allocator);
     const primary = t.screens.get(.primary).?;
 
-    // Old version-1 snapshots proceeded directly from SCREEN to READY. READY
+    // Older snapshots proceeded directly from SCREEN to READY. READY
     // is individually valid here, but CONTINUATION is now required first.
     var old_order: std.Io.Writer.Allocating = .init(testing.allocator);
     defer old_order.deinit();

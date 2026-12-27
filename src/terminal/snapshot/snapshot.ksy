@@ -5,7 +5,9 @@ meta:
   license: MIT
   endian: le
 doc: |
-  Ghostty terminal snapshot format version 1.
+  Private terminal snapshot format version 0x8001 (32769): upstream version 1
+  with extended five-byte page row headers carrying content columns and a
+  word-wrap flag.
 
   A complete snapshot contains an envelope, terminal-wide state, one or two
   renderable screen sequences, one raw standard-Stream CONTINUATION, a READY
@@ -156,7 +158,7 @@ types:
         contents: [0x47, 0x48, 0x4f, 0x53, 0x54, 0x53, 0x4e, 0x50]
       - id: version
         type: u2
-        valid: 1
+        valid: 32769
 
   record_header:
     doc: |

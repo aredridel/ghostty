@@ -109,8 +109,10 @@ extern "C" {
  * CRC32C, like every other record. Declared record counts, tags, and strict
  * decoding enforce the stream's ordering and completeness.
  *
- * Snapshot format version 1 is a work in progress and does not yet carry a
- * binary-compatibility guarantee.
+ * This build advertises private snapshot format version 0x8001, whose high
+ * bit marks the fork's extended page row headers (content columns and a
+ * word-wrap flag). Upstream Ghostty version-1 readers reject the private
+ * version as unsupported rather than misreading the extended rows.
  *
  * @see <a href="https://github.com/ghostty-org/ghostty/blob/main/src/terminal/snapshot/main.zig">Snapshot format and Zig codec documentation</a>
  *
