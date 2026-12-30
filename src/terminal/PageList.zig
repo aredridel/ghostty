@@ -5854,6 +5854,211 @@ pub fn eraseRowBounded(
     page.resetRow(&rows[node.rows() - 1]);
 }
 
+pub const InsertRowError = error{
+    /// An actual system OOM trying to allocate memory.
+    OutOfMemory,
+    /// The page holding the insertion point could not be split to make room.
+    OutOfSpace,
+};
+
+/// Insert one blank row at the given point, pushing the rows at and below it
+/// down by one.
+///
+/// The row goes into the spare capacity of the page that holds the point; a
+/// page that is full is split in half first so both halves have room. No page
+/// below the insertion point changes size, so the work is bounded by one
+/// page rather than by the depth of the scrollback, and the row coordinates
+/// of the pages below keep their meaning.
+///
+/// The inserted row is blank with default metadata (no wrap, no content).
+/// The point must name an existing row.
+pub fn insertRow(
+    self: *PageList,
+    pt: point.Point,
+) InsertRowError!void {
+    defer self.assertIntegrity();
+    const pn = self.pin(pt).?;
+    try self.insertRowIn(pn.node, pn.y);
+}
+
+fn insertRowIn(
+    self: *PageList,
+    node_in: *List.Node,
+    y_in: usize,
+) InsertRowError!void {
+    var node: *List.Node = node_in;
+    var y: usize = y_in;
+
+    if (node.rows() >= node.capacity().rows) {
+        if (node.rows() > 1) {
+            // Full page: split it so the point falls in a half with room.
+            // Both halves end up under capacity: the split point is at
+            // least one row in from either end.
+            const half: usize = node.rows() / 2;
+            self.split(.{ .node = node, .y = @intCast(half) }) catch |err| {
+                return switch (err) {
+                    error.OutOfMemory => error.OutOfMemory,
+                    error.OutOfSpace => error.OutOfSpace,
+                };
+            };
+            if (y >= half) {
+                y -= half;
+                node = node.next.?;
+            }
+        } else {
+            // A one-row page cannot be split. Give the new row a page of
+            // its own beside the row it precedes or follows.
+            const fresh = self.createPage(.{ .cap = node.capacity() }) catch |err| {
+                return switch (err) {
+                    error.OutOfMemory => error.OutOfMemory,
+                };
+            };
+            // The page's row 0 is the blank default its initialization
+            // wrote; exposing it is all that is needed.
+            fresh.page().size.rows = 1;
+            fresh.page().getRow(0).dirty = true;
+            if (y == 0) {
+                self.pages.insertBefore(node, fresh);
+            } else {
+                self.pages.insertAfter(node, fresh);
+            }
+            self.total_rows += 1;
+            self.page_compression.markActivity();
+            // Pins in `node` keep their row: the new row is on another page.
+            if (self.viewport == .pin) self.viewport_pin_row_offset = null;
+            self.limits.enforce(self, .lines);
+            self.limits.enforce(self, .bytes);
+            return;
+        }
+    }
+
+    const page = node.page();
+    const rows = page.rows.ptr(page.memory);
+    const n: usize = node.rows();
+    assert(n < node.capacity().rows);
+
+    // The slot just past the live rows is retired, and with it owns a blank
+    // cells region. Hand that region to the new row; the rows that move keep
+    // their own regions, because a row's cells offset travels in its header.
+    const spare_cells = rows[n].cells;
+
+    // Every row at and below the insertion point now names a different row.
+    self.invalidateNodeLayout(node);
+    // Shift the rows at and below the insertion point down one slot.
+    fastmem.move(Row, rows[y + 1 .. n + 1], rows[y..n]);
+    rows[y] = .{ .cells = spare_cells, .dirty = true };
+
+    page.size.rows = @intCast(n + 1);
+    page.dirty = true;
+    self.total_rows += 1;
+    self.page_compression.markActivity();
+
+    // A tracked pin on or below the insertion point follows its row down.
+    for (self.tracked_pins.keys()) |p| {
+        if (p.node != node or p.y < y) continue;
+        p.y += 1;
+    }
+
+    // Rows moved above the pinned viewport, so its cached offset is stale.
+    if (self.viewport == .pin) self.viewport_pin_row_offset = null;
+
+    self.limits.enforce(self, .lines);
+}
+
+pub const DeleteRowError = error{
+    /// An actual system OOM trying to allocate memory.
+    OutOfMemory,
+};
+
+/// Delete the row at the given point, pulling the rows below it up by one.
+///
+/// Only the page that holds the row changes: rows below it in the same page
+/// shift up, and the freed cells region is cleared and retired into the
+/// page's spare capacity. A page left with no rows is removed from the list.
+/// The work is bounded by one page, and the row coordinates of every other
+/// page keep their meaning.
+///
+/// A row in the active area cannot shorten the screen: the bottom row of the
+/// scrollback slides in at the top of the active area, or, when there is no
+/// scrollback at all, a blank row slides in at the bottom.
+pub fn deleteRow(
+    self: *PageList,
+    pt: point.Point,
+) DeleteRowError!void {
+    defer self.assertIntegrity();
+
+    const pn = self.pin(pt).?;
+    const was_active = self.pinIsActive(pn);
+    const node = pn.node;
+    const y: usize = pn.y;
+    const page = node.page();
+    const rows = page.rows.ptr(page.memory);
+    const n: usize = node.rows();
+
+    // Set the deleted row's header aside before it is overwritten: its cells
+    // region is the one to clear, and its flags say what managed memory to
+    // release with it.
+    var removed: Row = rows[y];
+
+    // Pull the rows below it up one slot. Their headers carry their cells
+    // regions, so nothing else needs to move.
+    if (y + 1 < n) fastmem.move(Row, rows[y .. n - 1], rows[y + 1 .. n]);
+
+    // Shrink the page before clearing the removed row: the shift left a
+    // duplicate of the last row's header in the freed slot, and the page's
+    // own integrity check must not see two rows claiming the same cells.
+    page.size.rows = @intCast(n - 1);
+
+    // Clear the deleted row's cells and metadata, and retire it into the slot
+    // the shift freed. Its cells region stays with it, which is left blank
+    // for the next insert.
+    page.clearCells(&removed, 0, page.size.cols);
+    removed.reset();
+    rows[n - 1] = removed;
+
+    page.dirty = true;
+    self.total_rows -= 1;
+    self.page_compression.markActivity();
+    self.invalidateNodeLayout(node);
+
+    // A tracked pin below the deleted row follows its row up. A pin on the
+    // deleted row stays where it is, which now holds the row that moved up.
+    for (self.tracked_pins.keys()) |p| {
+        if (p.node != node or p.y <= y) continue;
+        p.y -= 1;
+    }
+
+    if (self.viewport == .pin) self.viewport_pin_row_offset = null;
+
+    if (n == 1) self.removeEmptyPage(node);
+
+    // Deleting a row from the active area keeps the screen its full height:
+    // the bottom row of the scrollback slides in at the top of the active
+    // area, and only when there is no scrollback at all does a blank row
+    // slide in at the bottom.
+    if (was_active and self.total_rows < self.rows) _ = try self.grow();
+}
+
+/// Remove a page that has no rows left and move any tracked pin on it to a
+/// neighbour. Unlike `erasePage`, this page may sit anywhere in the list.
+fn removeEmptyPage(self: *PageList, node: *List.Node) void {
+    assert(node.rows() == 0);
+    assert(node.prev != null or node.next != null);
+
+    const target = node.prev orelse node.next.?;
+    const to_prev = node.prev != null;
+    const pin_keys = self.tracked_pins.keys();
+    for (pin_keys) |p| {
+        if (p.node != node) continue;
+        p.node = target;
+        p.y = if (to_prev) target.rows() - 1 else 0;
+        p.x = 0;
+    }
+
+    self.pages.remove(node);
+    self.destroyNode(node);
+}
+
 /// Erase all history rows, optionally up to a bottom-left bound.
 /// This always starts from the beginning of the history area.
 pub fn eraseHistory(
@@ -21223,4 +21428,255 @@ test "PageList memory pool fast path does not allocate" {
     }
     try testing.expectEqual(extra.len, counting.allocations);
     try testing.expectEqual(0, counting.deallocations);
+}
+
+/// A page list whose rows each carry their screen row (as a character) in the
+/// first cell, so tests can compare row content by reading that cell. The list
+/// is grown to span at least `pages` pages of scrollback.
+fn testListWithNumberedRows(
+    alloc: Allocator,
+    cols: size.CellCountInt,
+    rows: size.CellCountInt,
+) !PageList {
+    var s = try init(alloc, .{ .cols = cols, .rows = rows });
+    errdefer s.deinit();
+    return s;
+}
+
+fn testMarkRows(s: *PageList) void {
+    var it = s.pageIterator(.right_down, .{ .screen = .{} }, null);
+    var n: u21 = 0;
+    while (it.next()) |chunk| {
+        for (chunk.rows(), 0..) |_, i| {
+            const rac = chunk.node.page().getRowAndCell(0, chunk.start + i);
+            rac.cell.* = .init(0xE000 + n);
+            n += 1;
+        }
+    }
+}
+
+/// Write every row's first cell into `out` as its codepoint, with 0 for a
+/// blank row, and return how many rows there were.
+fn testCollectRows(s: *PageList, out: []u21) usize {
+    var it = s.pageIterator(.right_down, .{ .screen = .{} }, null);
+    var n: usize = 0;
+    while (it.next()) |chunk| {
+        for (chunk.rows(), 0..) |_, i| {
+            const cell = chunk.node.page().getRowAndCell(0, chunk.start + i).cell;
+            out[n] = if (cell.isEmpty()) 0 else cell.content.codepoint.data;
+            n += 1;
+        }
+    }
+    return n;
+}
+
+test "PageList insertRow adds a blank row and shifts the rest down" {
+    const testing = std.testing;
+    const alloc = testing.allocator;
+
+    var s = try init(alloc, .{ .cols = 10, .rows = 5 });
+    defer s.deinit();
+    testMarkRows(&s);
+
+    // Insert into the middle of active area row 2.
+    try s.insertRow(.{ .active = .{ .y = 2 } });
+
+    try testing.expectEqual(@as(usize, 6), s.total_rows);
+    const seen = try alloc.alloc(u21, 6);
+    defer alloc.free(seen);
+    const n = testCollectRows(&s, seen);
+    try testing.expectEqual(@as(usize, 6), n);
+    try testing.expectEqualSlices(u21, &.{
+        0xE000, 0xE001, 0, 0xE002, 0xE003, 0xE004,
+    }, seen[0..n]);
+}
+
+test "PageList insertRow does not resize or add pages below the insertion point" {
+    const testing = std.testing;
+    const alloc = testing.allocator;
+
+    var s = try init(alloc, .{ .cols = 80, .rows = 24 });
+    defer s.deinit();
+
+    // Grow into several full pages of scrollback, then one more page.
+    {
+        const page = s.pages.last.?.page();
+        for (0..page.capacity.rows * 3) |_| _ = try s.grow();
+    }
+
+    // Free a row in the first page so the insert has room there.
+    try s.deleteRow(.{ .screen = .{ .y = 0 } });
+    testMarkRows(&s);
+
+    var before: [64]usize = undefined;
+    var before_len: usize = 0;
+    {
+        var it = s.pages.first;
+        while (it) |node| : (it = node.next) {
+            before[before_len] = node.rows();
+            before_len += 1;
+        }
+    }
+    const pages_before = s.totalPages();
+    const total_before = s.total_rows;
+
+    try s.insertRow(.{ .screen = .{ .y = 1 } });
+
+    // The page holding the insertion point took the row; every other page
+    // kept its size and the list gained no page.
+    try testing.expectEqual(pages_before, s.totalPages());
+    try testing.expectEqual(total_before + 1, s.total_rows);
+    var it = s.pages.first;
+    var idx: usize = 0;
+    while (it) |node| : (it = node.next) {
+        const expected = if (idx == 0) before[0] + 1 else before[idx];
+        try testing.expectEqual(expected, node.rows());
+        idx += 1;
+    }
+    try testing.expectEqual(before_len, idx);
+}
+
+test "PageList insertRow splits a full page and keeps every row" {
+    const testing = std.testing;
+    const alloc = testing.allocator;
+
+    var s = try init(alloc, .{ .cols = 10, .rows = 5 });
+    defer s.deinit();
+
+    // Fill the first page, then start a second one.
+    while (s.pages.last.?.rows() < s.pages.last.?.capacity().rows) _ = try s.grow();
+    _ = try s.grow();
+    testMarkRows(&s);
+
+    const total_before = s.total_rows;
+    const pages_before = s.totalPages();
+    try testing.expectEqual(@as(usize, 2), pages_before);
+
+    // Insert at the top of the full first page.
+    try s.insertRow(.{ .screen = .{ .y = 0 } });
+
+    try testing.expectEqual(total_before + 1, s.total_rows);
+    try testing.expectEqual(pages_before + 1, s.totalPages());
+
+    // The new blank row is first and every other row follows in its old order.
+    const seen = try alloc.alloc(u21, total_before + 1);
+    defer alloc.free(seen);
+    const n = testCollectRows(&s, seen);
+    try testing.expectEqual(total_before + 1, n);
+    try testing.expectEqual(@as(u21, 0), seen[0]);
+    for (seen[1..n], 0..) |cp, i| {
+        try testing.expectEqual(@as(u21, @intCast(0xE000 + i)), cp);
+    }
+}
+
+test "PageList deleteRow removes a row, pulls the rest up, and keeps the active area full" {
+    const testing = std.testing;
+    const alloc = testing.allocator;
+
+    var s = try init(alloc, .{ .cols = 10, .rows = 5 });
+    defer s.deinit();
+    testMarkRows(&s);
+
+    // Delete from the middle of the active area: the rows below shuffle up,
+    // and a blank row slides in at the bottom so the screen keeps its height.
+    try s.deleteRow(.{ .active = .{ .y = 2 } });
+
+    try testing.expectEqual(@as(usize, 5), s.total_rows);
+    const page = s.pages.last.?.page();
+    var seen: [5]u21 = undefined;
+    const n = testCollectRows(&s, &seen);
+    try testing.expectEqual(@as(usize, 5), n);
+    try testing.expectEqualSlices(u21, &.{
+        0xE000, 0xE001, 0xE003, 0xE004, 0,
+    }, seen[0..n]);
+    try testing.expectEqual(@as(usize, 5), page.size.rows);
+}
+
+test "PageList deleteRow pulls backscroll in from the top to keep the screen full" {
+    const testing = std.testing;
+    const alloc = testing.allocator;
+
+    var s = try init(alloc, .{ .cols = 10, .rows = 5 });
+    defer s.deinit();
+
+    // Three rows of scrollback above the five-row screen.
+    for (0..3) |_| _ = try s.grow();
+    testMarkRows(&s);
+    try testing.expectEqual(@as(usize, 8), s.total_rows);
+
+    // Deleting a row of the active area leaves the screen five rows tall:
+    // the last scrollback row becomes the top row of the active area.
+    try s.deleteRow(.{ .active = .{ .y = 2 } });
+
+    try testing.expectEqual(@as(usize, 7), s.total_rows);
+    const seen = try alloc.alloc(u21, 7);
+    defer alloc.free(seen);
+    const n = testCollectRows(&s, seen);
+    try testing.expectEqual(@as(usize, 7), n);
+    try testing.expectEqualSlices(u21, &.{
+        0xE000, 0xE001, 0xE002, 0xE003, 0xE004, 0xE006, 0xE007,
+    }, seen[0..n]);
+
+    // The active area still starts at row 2 (total_rows - rows).
+    const active_top = s.getTopLeft(.active);
+    try testing.expectEqual(@as(usize, 2), s.total_rows - s.rows);
+    try testing.expectEqual(@as(u21, 0xE002), active_top.rowAndCell().cell.content.codepoint.data);
+}
+
+test "PageList deleteRow slides in a blank row when there is no backscroll" {
+    const testing = std.testing;
+    const alloc = testing.allocator;
+
+    var s = try init(alloc, .{ .cols = 10, .rows = 5 });
+    defer s.deinit();
+
+    // A screen of five rows has no history above the active area, so every
+    // deletion is from the active area and the height never changes.
+    try s.deleteRow(.{ .active = .{ .y = 2 } });
+    try testing.expectEqual(@as(usize, 5), s.total_rows);
+}
+
+test "PageList insertRow keeps tracked pins on their rows" {
+    const testing = std.testing;
+    const alloc = testing.allocator;
+
+    var s = try init(alloc, .{ .cols = 10, .rows = 5 });
+    defer s.deinit();
+    testMarkRows(&s);
+
+    const on_above = try s.trackPin(s.pin(.{ .active = .{ .y = 1 } }).?);
+    defer s.untrackPin(on_above);
+    const on_below = try s.trackPin(s.pin(.{ .active = .{ .y = 3 } }).?);
+    defer s.untrackPin(on_below);
+
+    try s.insertRow(.{ .active = .{ .y = 2 } });
+
+    try testing.expectEqual(@as(usize, 1), on_above.y);
+    try testing.expectEqual(@as(usize, 4), on_below.y);
+    try testing.expectEqual(@as(u21, 0xE003), on_below.rowAndCell().cell.content.codepoint.data);
+}
+
+test "PageList deleteRow keeps a scrolled-back viewport offset true" {
+    const testing = std.testing;
+    const alloc = testing.allocator;
+
+    var s = try init(alloc, .{ .cols = 80, .rows = 24 });
+    defer s.deinit();
+
+    {
+        const page = s.pages.last.?.page();
+        for (0..page.capacity.rows * 2) |_| _ = try s.grow();
+    }
+
+    const pin_y = 10;
+    s.scroll(.{ .pin = s.pin(.{ .screen = .{ .y = pin_y } }).? });
+    try testing.expectEqual(@as(usize, pin_y), s.scrollbar().offset);
+
+    // Inserting above the viewport pushes its absolute offset down by one.
+    try s.insertRow(.{ .screen = .{ .y = 0 } });
+    try testing.expectEqual(@as(usize, pin_y + 1), s.scrollbar().offset);
+
+    // Deleting that row again brings it back.
+    try s.deleteRow(.{ .screen = .{ .y = 0 } });
+    try testing.expectEqual(@as(usize, pin_y), s.scrollbar().offset);
 }
