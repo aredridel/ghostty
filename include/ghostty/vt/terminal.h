@@ -3245,6 +3245,46 @@ GHOSTTY_API void ghostty_terminal_scroll_viewport(GhosttyTerminal terminal,
                                        GhosttyTerminalScrollViewport behavior);
 
 /**
+ * Edit one logical line: delete characters at an offset and insert text,
+ * then lay the line out again.
+ *
+ * The line is the one holding screen row `row`, counted from the oldest row
+ * (0). `offset` is a 1-based display-cell position within the line. A
+ * character is deleted or inserted at its start, and an offset past the end
+ * of a row continues at the start of the row below. Deleting or inserting
+ * across the end of the line stops at its end.
+ *
+ * The inserted text is UTF-8 and takes the terminal's current pen (its
+ * colors and attributes). A control character in the text is ignored.
+ *
+ * The line is re-wrapped under the terminal's current wrap mode. When it
+ * needs more rows, rows are inserted below it; when it needs fewer, the
+ * spare rows are deleted. The rows below shift by that difference; nothing
+ * else on the screen moves.
+ *
+ * Any line may be edited, including the active area.
+ *
+ * @param terminal The terminal handle (NULL returns GHOSTTY_INVALID_VALUE)
+ * @param row The screen row of the line, from the oldest row (0)
+ * @param offset The 1-based display-cell position within the line
+ * @param delete_count The number of characters to delete at the offset
+ * @param text The UTF-8 text to insert (NULL is allowed when text_len is 0)
+ * @param text_len The byte length of text
+ * @return GHOSTTY_SUCCESS on success, GHOSTTY_OUT_OF_MEMORY when memory is
+ *         exhausted, GHOSTTY_OUT_OF_SPACE when the page cannot grow, or
+ *         GHOSTTY_INVALID_VALUE for a NULL handle, missing text, or a row
+ *         that does not exist
+ *
+ * @ingroup terminal
+ */
+GHOSTTY_API GhosttyResult ghostty_terminal_edit_line(GhosttyTerminal terminal,
+                                          uint32_t row,
+                                          size_t offset,
+                                          size_t delete_count,
+                                          const uint8_t* text,
+                                          size_t text_len);
+
+/**
  * Return the current compression activity token.
  *
  * The token is opaque and only equality comparisons are meaningful. An

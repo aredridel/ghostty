@@ -1723,6 +1723,38 @@ pub fn scroll_viewport(
     });
 }
 
+/// Edit one logical line: delete `delete_count` characters at `offset` and
+/// insert `text` there, then re-wrap the line.
+///
+/// `row` is any screen row of the line, counted from the oldest (0).
+/// `offset` is the 1-based display-cell position within the line. The
+/// inserted text is UTF-8 and takes the terminal's current pen style.
+///
+/// C: ghostty_terminal_edit_line
+pub fn edit_line(
+    terminal_: Terminal,
+    row_: u32,
+    offset: usize,
+    delete_count: usize,
+    ptr_: ?[*]const u8,
+    len: usize,
+) callconv(lib.calling_conv) Result {
+    const t: *ZigTerminal = (terminal_ orelse return .invalid_value).terminal;
+    const text: []const u8 = if (ptr_) |ptr|
+        ptr[0..len]
+    else if (len == 0)
+        ""
+    else
+        return .invalid_value;
+
+    t.editLine(row_, offset, delete_count, text) catch |err| return switch (err) {
+        error.OutOfMemory => .out_of_memory,
+        error.OutOfSpace => .out_of_space,
+        error.NoLine => .invalid_value,
+    };
+    return .success;
+}
+
 /// Read a terminal mode (DEC private or ANSI).
 ///
 /// C: ghostty_terminal_get_mode
@@ -3007,6 +3039,49 @@ test "get memory_usage size rule" {
 test "scroll_viewport null" {
     scroll_viewport(null, .{ .tag = .top, .value = undefined });
     scroll_viewport(null, .{ .tag = .row, .value = .{ .row = 1 } });
+}
+
+test "edit_line" {
+    var t: Terminal = null;
+    try testing.expectEqual(Result.success, new(
+        &lib.alloc.test_allocator,
+        &t,
+        10,
+        3,
+    ));
+    defer free(t);
+
+    const zt = t.?.terminal;
+
+    // Write "hello" and move it into the scrollback so the edit is on a
+    // history line, then write "world".
+    vt_write(t, "hello\x1bD\x1bD\x1bD", 11);
+
+    try testing.expectEqual(
+        Result.success,
+        edit_line(t, 0, 2, 0, "XX", 2),
+    );
+    {
+        const str = try zt.screens.active.dumpStringAlloc(testing.allocator, .{ .screen = .{} });
+        defer testing.allocator.free(str);
+        try testing.expectEqualStrings("hXXello", str);
+    }
+
+    // Deleting past the end of the line stops at the end.
+    try testing.expectEqual(
+        Result.success,
+        edit_line(t, 0, 2, 99, null, 0),
+    );
+    {
+        const str = try zt.screens.active.dumpStringAlloc(testing.allocator, .{ .screen = .{} });
+        defer testing.allocator.free(str);
+        try testing.expectEqualStrings("h", str);
+    }
+
+    // A row that does not exist is an invalid value, as is missing text.
+    try testing.expectEqual(Result.invalid_value, edit_line(t, 999, 1, 0, "x", 1));
+    try testing.expectEqual(Result.invalid_value, edit_line(t, 0, 1, 0, null, 3));
+    try testing.expectEqual(Result.invalid_value, edit_line(null, 0, 1, 0, "x", 1));
 }
 
 test "compression invalid arguments" {
