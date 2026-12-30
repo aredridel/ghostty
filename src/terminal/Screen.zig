@@ -984,6 +984,7 @@ pub fn cursorDownScroll(self: *Screen) !void {
             // metadata (wrap state, semantic prompt) from the
             // discarded content.
             self.cursor.page_row.reset();
+            self.pages.linesChanged();
 
             self.cursorMarkDirty();
         } else {
@@ -1646,6 +1647,7 @@ pub fn cursorResetWrap(self: *Screen) void {
 
     // This row does not wrap and the next row is not wrapped to
     page_row.wrap = false;
+    self.pages.linesChanged();
 
     if (self.cursor.page_pin.down(1)) |next_row| {
         next_row.rowAndCell().row.wrap_continuation = false;
@@ -1752,6 +1754,9 @@ pub fn clearRows(
     protected: bool,
 ) void {
     defer self.assertIntegrity();
+
+    // Clearing rows drops their wrap flags, which ends logical lines.
+    self.pages.linesChanged();
 
     var it = self.pages.pageIterator(.right_down, tl, bl);
     while (it.next()) |chunk| {
@@ -3887,6 +3892,7 @@ pub fn testWriteString(self: *Screen, text: []const u8) !void {
             assert(self.cursor.x == self.pages.cols - 1);
             self.cursor.pending_wrap = false;
             self.cursor.page_row.wrap = true;
+            self.pages.linesChanged();
             try self.cursorDownOrScroll();
             self.cursorHorizontalAbsolute(0);
             self.cursor.page_row.wrap_continuation = true;
@@ -3933,6 +3939,7 @@ pub fn testWriteString(self: *Screen, text: []const u8) !void {
                     if (self.cursor.hyperlink_id > 0) try self.cursorSetHyperlink();
 
                     self.cursor.page_row.wrap = true;
+                    self.pages.linesChanged();
                     try self.cursorDownOrScroll();
                     self.cursorHorizontalAbsolute(0);
                     self.cursor.page_row.wrap_continuation = true;

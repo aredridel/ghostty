@@ -2058,6 +2058,7 @@ fn printWordWrap(self: *Terminal, c: u21) !bool {
 
     screen.cursorMarkDirty();
     screen.assertIntegrity();
+    screen.pages.linesChanged();
     return true;
 }
 
@@ -2105,6 +2106,9 @@ fn printWrap(self: *Terminal, c: u21) !void {
 
     // Assure that our screen is consistent
     self.screens.active.assertIntegrity();
+
+    // The wrap flag on the row just left ends its logical line.
+    self.screens.active.pages.linesChanged();
 }
 
 /// Set the charset into the given slot.
@@ -3317,6 +3321,8 @@ fn invalidateFullWidthRowRange(
 ///
 /// Moves the cursor to the left margin.
 pub fn insertLines(self: *Terminal, count: usize) void {
+    // Shifting rows inside the scrolling region moves wrap boundaries.
+    self.screens.active.pages.linesChanged();
     // Rare, but happens
     if (count == 0) return;
 
@@ -3491,6 +3497,8 @@ pub fn insertLines(self: *Terminal, count: usize) void {
 ///
 /// Moves the cursor to the left margin.
 pub fn deleteLines(self: *Terminal, count: usize) void {
+    // Shifting rows inside the scrolling region moves wrap boundaries.
+    self.screens.active.pages.linesChanged();
     // Rare, but happens
     if (count == 0) return;
 
@@ -3650,6 +3658,8 @@ pub fn deleteLines(self: *Terminal, count: usize) void {
 ///
 /// The inserted cells are colored according to the current SGR state.
 pub fn insertBlanks(self: *Terminal, count: usize) void {
+    // Shifting rows inside the scrolling region moves wrap boundaries.
+    self.screens.active.pages.linesChanged();
     // Unset pending wrap state without wrapping. Note: this purposely
     // happens BEFORE the scroll region check below, because that's what
     // xterm does.

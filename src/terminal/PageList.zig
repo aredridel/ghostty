@@ -460,6 +460,19 @@ limits: Limits,
 /// See `word_wrap.zig` and the WORD WRAP design doc.
 word_wrap_boundaries: word_wrap.Set = .{},
 
+/// Cached logical lines, computed from the rows' wrap flags on demand by
+/// `logicalLines`. A logical line is a run of physical rows joined by soft
+/// wrap: the pair is half-open [start, end) in screen-row coordinates, so a
+/// line covers rows `start..end` and `end` starts the next line.
+///
+/// Nothing keeps this true as rows move: every operation that can change a
+/// wrap boundary (printing, line insert/delete, erase, reflow, a page being
+/// replaced) calls `linesChanged`, which drops the cache, and the next read
+/// rebuilds it. That keeps the cost in one place instead of in every
+/// mutation.
+lines_cache: std.ArrayList(LogicalLine) = .empty,
+lines_valid: bool = false,
+
 /// The total number of rows represented by this PageList. This is used
 /// specifically for scrollbar information so we can have the total size.
 total_rows: usize,
@@ -829,6 +842,7 @@ const IntegrityError = error{
     TrackedPinInvalid,
     ViewportPinOffsetMismatch,
     ViewportPinInsufficientRows,
+    LogicalLinesStale,
 };
 
 /// Verify the integrity of the PageList. This is expensive and should
@@ -856,6 +870,49 @@ fn verifyIntegrity(self: *const PageList) IntegrityError!void {
                 );
                 return IntegrityError.PageSerialInvalid;
             }
+        }
+    }
+
+    // A cached logical-line index must agree with the rows' wrap flags.
+    // This catches a wrap-flag write or row move that forgot `linesChanged`,
+    // since the cache would otherwise keep serving boundaries that no longer
+    // exist.
+    if (self.lines_valid) {
+        var idx: u32 = 0;
+        var start: u32 = 0;
+        var line_i: usize = 0;
+        var bad = false;
+        var node_ = self.pages.first;
+        while (node_ != null and !bad) : (node_ = node_.?.next) {
+            const node = node_.?;
+            const count = node.rows();
+            if (count == 0) continue;
+            const page = node.page();
+            for (0..count) |y| {
+                idx += 1;
+                if (page.getRow(y).wrap) continue;
+                if (line_i >= self.lines_cache.items.len or
+                    self.lines_cache.items[line_i].start != start or
+                    self.lines_cache.items[line_i].end != idx)
+                {
+                    bad = true;
+                    break;
+                }
+                line_i += 1;
+                start = idx;
+            }
+        }
+        if (!bad and start < idx) {
+            if (line_i >= self.lines_cache.items.len or
+                self.lines_cache.items[line_i].start != start or
+                self.lines_cache.items[line_i].end != idx)
+            {
+                bad = true;
+            } else line_i += 1;
+        }
+        if (bad or line_i != self.lines_cache.items.len) {
+            log.warn("PageList integrity violation: logical-line cache is stale", .{});
+            return IntegrityError.LogicalLinesStale;
         }
     }
 
@@ -977,6 +1034,9 @@ pub fn deinit(self: *PageList) void {
     // Always deallocate our hashmap.
     self.tracked_pins.deinit(self.pool.alloc);
 
+    // And the logical-line cache.
+    self.lines_cache.deinit(self.pool.alloc);
+
     // Release every page and node back to the pools, then free the pools.
     releasePages(&self.pool, self.pages);
     self.pool.deinit();
@@ -994,6 +1054,10 @@ pub fn reset(self: *PageList) void {
 
     // Reset discards all scrollback, so there is nothing left to compress.
     self.page_compression.reset();
+
+    // The rows are rebuilt from scratch, so any cached lines are gone; this
+    // does not mark compression activity, matching the reset's own meaning.
+    self.lines_valid = false;
 
     // Begin a new whole-list validity epoch before rebuilding from the pools.
     // Every old reference now has a serial below the epoch and can be rejected
@@ -1278,7 +1342,7 @@ pub fn resize(self: *PageList, opts: Resize) Allocator.Error!void {
     // reschedule compression.
     // TODO(mitchellh): Deferred reflow on non-viewport/non-active pages.
     self.page_compression.reset();
-    self.page_compression.markActivity();
+    self.linesChanged();
 
     if (comptime std.debug.runtime_safety) {
         // Resize does not work with 0 values, this should be protected
@@ -3643,7 +3707,7 @@ pub fn scroll(self: *PageList, behavior: Scroll) void {
     // renderer's idle delay. False positives from clamped scrolling are cheap.
     defer {
         self.page_compression.reset();
-        self.page_compression.markActivity();
+        self.linesChanged();
     }
 
     switch (behavior) {
@@ -3972,6 +4036,7 @@ pub fn scrollClear(self: *PageList) Allocator.Error!void {
 pub fn invalidateNodeLayout(self: *PageList, node: *List.Node) void {
     node.serial = self.page_serial;
     self.page_serial += 1;
+    self.lines_valid = false;
 }
 
 /// Compact a page to use the minimum required memory for the contents
@@ -4045,7 +4110,7 @@ pub fn compact(self: *PageList, node: *List.Node) Allocator.Error!?*List.Node {
     self.pages.insertBefore(node, new_node);
     self.pages.remove(node);
     self.destroyNode(node);
-    self.page_compression.markActivity();
+    self.linesChanged();
 
     new_page.assertIntegrity();
     return new_node;
@@ -4121,7 +4186,7 @@ pub fn split(
 
     // Failable split work is complete; shortening the source changes its row range.
     self.invalidateNodeLayout(original_node);
-    self.page_compression.markActivity();
+    self.linesChanged();
 
     // Move any tracked pins from the copied rows
     for (self.tracked_pins.keys()) |tracked| {
@@ -4340,7 +4405,7 @@ pub fn grow(self: *PageList) Allocator.Error!?*List.Node {
     defer self.assertIntegrity();
 
     // Growing can move a complete page behind the active boundary.
-    self.page_compression.markActivity();
+    self.linesChanged();
 
     const last = self.pages.last.?;
     if (last.capacity().rows > last.rows()) {
@@ -4710,7 +4775,7 @@ pub fn increaseCapacity(
     self.pages.insertBefore(node, new_node);
     self.pages.remove(node);
     self.destroyNode(node);
-    self.page_compression.markActivity();
+    self.linesChanged();
 
     new_page.assertIntegrity();
     return new_node;
@@ -4854,7 +4919,7 @@ pub const PageAllocation = struct {
                 offset.* += node.rows();
             }
         }
-        destination.page_compression.markActivity();
+        destination.linesChanged();
 
         destination.assertIntegrity();
         self.node = null;
@@ -5541,7 +5606,7 @@ pub fn eraseRow(
     // Erasing history may restore compressed pages. Mark unconditionally
     // because incrementing the activity token is cheaper than locating the
     // active boundary.
-    self.page_compression.markActivity();
+    self.linesChanged();
 
     // In order to move the following rows up we rotate the rows array by 1.
     // The rotate operation turns e.g. [ 0 1 2 3 ] in to [ 1 2 3 0 ], which
@@ -5661,7 +5726,7 @@ pub fn eraseRowBounded(
     // Erasing history may restore compressed pages. Mark unconditionally
     // because incrementing the activity token is cheaper than locating the
     // active boundary.
-    self.page_compression.markActivity();
+    self.linesChanged();
 
     // If the row limit is less than the remaining rows before the end of the
     // page, then we clear the row, rotate it to the end of the boundary limit
@@ -5923,7 +5988,7 @@ fn insertRowIn(
                 self.pages.insertAfter(node, fresh);
             }
             self.total_rows += 1;
-            self.page_compression.markActivity();
+            self.linesChanged();
             // Pins in `node` keep their row: the new row is on another page.
             if (self.viewport == .pin) self.viewport_pin_row_offset = null;
             self.limits.enforce(self, .lines);
@@ -5951,7 +6016,7 @@ fn insertRowIn(
     page.size.rows = @intCast(n + 1);
     page.dirty = true;
     self.total_rows += 1;
-    self.page_compression.markActivity();
+    self.linesChanged();
 
     // A tracked pin on or below the insertion point follows its row down.
     for (self.tracked_pins.keys()) |p| {
@@ -6018,7 +6083,7 @@ pub fn deleteRow(
 
     page.dirty = true;
     self.total_rows -= 1;
-    self.page_compression.markActivity();
+    self.linesChanged();
     self.invalidateNodeLayout(node);
 
     // A tracked pin below the deleted row follows its row up. A pin on the
@@ -6093,7 +6158,7 @@ fn eraseRows(
     bl_pt: ?point.Point,
 ) void {
     defer self.assertIntegrity();
-    self.page_compression.markActivity();
+    self.linesChanged();
 
     // The count of rows that was erased.
     var erased: usize = 0;
@@ -7371,6 +7436,78 @@ fn totalRows(self: *const PageList) usize {
     return rows;
 }
 
+/// A logical line: a run of physical rows joined by soft wrap, as a half-open
+/// pair `[start, end)` of screen-row coordinates (0 = oldest row).
+pub const LogicalLine = struct {
+    start: u32,
+    end: u32,
+};
+
+/// The logical lines of the whole screen, oldest first, from the rows'
+/// `wrap` flags: row `e - 1`'s flag says the line continues at row `e`.
+///
+/// Computed on demand and cached: callers hold the returned slice only until
+/// the next PageList mutation. The cache is rebuilt whenever an operation
+/// that could move a wrap boundary calls `linesChanged`. Compressed pages are
+/// read through a borrowed view here, so a rebuild never undoes compression.
+pub fn logicalLines(self: *PageList) Allocator.Error![]const LogicalLine {
+    if (self.lines_valid) return self.lines_cache.items;
+
+    self.lines_cache.clearRetainingCapacity();
+
+    var start: u32 = 0;
+    var idx: u32 = 0;
+    var node_ = self.pages.first;
+    while (node_) |node| : (node_ = node.next) {
+        const count = node.rows();
+        if (count == 0) continue;
+        var preserved = try node.pagePreservingState(self.pool.alloc);
+        defer preserved.deinit();
+        const page = preserved.page();
+        for (0..count) |y| {
+            const row = page.getRow(y);
+            idx += 1;
+            if (row.wrap) continue;
+            try self.lines_cache.append(self.pool.alloc, .{ .start = start, .end = idx });
+            start = idx;
+        }
+    }
+    if (start < idx) {
+        try self.lines_cache.append(self.pool.alloc, .{ .start = start, .end = idx });
+    }
+
+    self.lines_valid = true;
+    return self.lines_cache.items;
+}
+
+/// The logical line holding the given screen row. The row must exist in the
+/// screen; a row past the last line is returned as a one-row line.
+pub fn logicalLineAt(self: *PageList, row: u32) Allocator.Error!LogicalLine {
+    const lines = try self.logicalLines();
+    var lo: usize = 0;
+    var hi: usize = lines.len;
+    while (lo < hi) {
+        const mid = lo + (hi - lo) / 2;
+        if (row >= lines[mid].end) {
+            lo = mid + 1;
+        } else if (row < lines[mid].start) {
+            hi = mid;
+        } else {
+            return lines[mid];
+        }
+    }
+    return .{ .start = row, .end = row + 1 };
+}
+
+/// Drop the cached logical lines: some operation moved rows or wrap flags.
+///
+/// Every wrap-flag write and every row-moving operation calls this. It is
+/// cheap (a flag and a counter), so it can be called on the hot print path.
+pub fn linesChanged(self: *PageList) void {
+    self.lines_valid = false;
+    self.page_compression.markActivity();
+}
+
 /// The total number of pages in this list. This should only be used
 /// for tests since it is O(N) over the list of pages.
 pub fn totalPages(self: *const PageList) usize {
@@ -7638,7 +7775,7 @@ const Limits = struct {
             // that boundary page whole even if its history exceeds the heuristic.
             if (first == pagelist.getTopLeft(.active).node) break;
 
-            if (removed == 0) pagelist.page_compression.markActivity();
+            if (removed == 0) pagelist.linesChanged();
 
             const first_rows = first.rows();
 
@@ -9099,7 +9236,7 @@ test "PageList incremental compression bounds inspected pages" {
     // metadata-only skip budget without stopping at a resident attempt.
     _ = s.compress(.full);
     s.page_compression.reset();
-    s.page_compression.markActivity();
+    s.linesChanged();
     try testing.expectEqual(
         incremental_compression_max_inspected + 1,
         s.memoryStats().compressed_pages,
@@ -9527,7 +9664,7 @@ test "PageList incremental compression keeps progress after tail growth" {
     try s.growColdPagesForTest(incremental_compression_max_inspected + 1);
     _ = s.compress(.full);
     s.page_compression.reset();
-    s.page_compression.markActivity();
+    s.linesChanged();
 
     var expected_last = s.pages.first.?;
     for (1..incremental_compression_max_inspected) |_|
@@ -21679,4 +21816,94 @@ test "PageList deleteRow keeps a scrolled-back viewport offset true" {
     // Deleting that row again brings it back.
     try s.deleteRow(.{ .screen = .{ .y = 0 } });
     try testing.expectEqual(@as(usize, pin_y), s.scrollbar().offset);
+}
+
+/// Mark rows joined by soft wrap in sequence: every `marks[i]` is row i's
+/// wrap flag (true: the next row continues this line).
+fn testSetWraps(s: *PageList, marks: []const bool) void {
+    var it = s.pageIterator(.right_down, .{ .screen = .{} }, null);
+    var i: usize = 0;
+    while (it.next()) |chunk| {
+        const page = chunk.node.page();
+        for (0..chunk.end - chunk.start) |j| {
+            if (i >= marks.len) return;
+            page.getRow(chunk.start + j).wrap = marks[i];
+            i += 1;
+        }
+    }
+}
+
+test "PageList logicalLines groups rows by their wrap flags" {
+    const testing = std.testing;
+    const alloc = testing.allocator;
+
+    var s = try init(alloc, .{ .cols = 10, .rows = 6 });
+    defer s.deinit();
+
+    // Rows 0-1 wrap, row 1 ends; rows 2-4 wrap, row 4 ends; row 5 alone.
+    testSetWraps(&s, &.{ true, false, true, true, false, false });
+    const lines = try s.logicalLines();
+    try testing.expectEqual(@as(usize, 3), lines.len);
+    try testing.expectEqual(LogicalLine{ .start = 0, .end = 2 }, lines[0]);
+    try testing.expectEqual(LogicalLine{ .start = 2, .end = 5 }, lines[1]);
+    try testing.expectEqual(LogicalLine{ .start = 5, .end = 6 }, lines[2]);
+}
+
+test "PageList logicalLines spans pages and covers every row" {
+    const testing = std.testing;
+    const alloc = testing.allocator;
+
+    var s = try init(alloc, .{ .cols = 10, .rows = 5 });
+    defer s.deinit();
+    while (s.pages.last.?.rows() < s.pages.last.?.capacity().rows) _ = try s.grow();
+    _ = try s.grow(); // starts a second page
+
+    // Every row wraps: one logical line over the whole list, across pages.
+    const total = s.total_rows;
+    const marks = try alloc.alloc(bool, total);
+    defer alloc.free(marks);
+    @memset(marks, true);
+    marks[total - 1] = false;
+    testSetWraps(&s, marks);
+
+    const lines = try s.logicalLines();
+    try testing.expectEqual(@as(usize, 1), lines.len);
+    try testing.expectEqual(LogicalLine{ .start = 0, .end = @intCast(total) }, lines[0]);
+}
+
+test "PageList logicalLineAt finds the line holding a row" {
+    const testing = std.testing;
+    const alloc = testing.allocator;
+
+    var s = try init(alloc, .{ .cols = 10, .rows = 6 });
+    defer s.deinit();
+    testSetWraps(&s, &.{ true, false, true, true, false, false });
+
+    try testing.expectEqual(LogicalLine{ .start = 0, .end = 2 }, try s.logicalLineAt(0));
+    try testing.expectEqual(LogicalLine{ .start = 0, .end = 2 }, try s.logicalLineAt(1));
+    try testing.expectEqual(LogicalLine{ .start = 2, .end = 5 }, try s.logicalLineAt(4));
+    try testing.expectEqual(LogicalLine{ .start = 5, .end = 6 }, try s.logicalLineAt(5));
+}
+
+test "PageList logicalLines rebuilds after a wrap flag changes" {
+    const testing = std.testing;
+    const alloc = testing.allocator;
+
+    var s = try init(alloc, .{ .cols = 10, .rows = 6 });
+    defer s.deinit();
+    testSetWraps(&s, &.{ true, false, true, true, false, false });
+
+    const before = try s.logicalLines();
+    try testing.expectEqual(@as(usize, 3), before.len);
+
+    // Clear the first wrap flag the way print does, then invalidate.
+    const page = s.pages.first.?.page();
+    page.getRow(0).wrap = false;
+    s.linesChanged();
+
+    const after = try s.logicalLines();
+    try testing.expectEqual(@as(usize, 4), after.len);
+    try testing.expectEqual(LogicalLine{ .start = 0, .end = 1 }, after[0]);
+    try testing.expectEqual(LogicalLine{ .start = 1, .end = 2 }, after[1]);
+    try testing.expectEqual(LogicalLine{ .start = 2, .end = 5 }, after[2]);
 }
