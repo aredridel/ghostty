@@ -4117,6 +4117,390 @@ fn setCursorInLogicalLine(
     cursor.pending_wrap = false;
 }
 
+/// A character of a logical line, detached from the page it came from so the
+/// line can be laid out again after its rows or pages change.
+pub const LineCell = struct {
+    cp: u21 = 0,
+    style: style.Style = .{},
+    wide: bool = false,
+    /// Extra codepoints of a grapheme cluster (the base is `cp`).
+    grapheme: []const u21 = &.{},
+    hyperlink: ?hyperlink.Hyperlink = null,
+    protected: bool = false,
+    semantic: Cell.SemanticContent = .output,
+
+    fn columns(self: LineCell) usize {
+        return if (self.wide) 2 else 1;
+    }
+};
+
+pub const EditLineError = error{
+    OutOfMemory,
+    OutOfSpace,
+    /// The row or offset does not exist.
+    NoLine,
+};
+
+fn editCapacity(err: PageList.InsertRowError) EditLineError {
+    return switch (err) {
+        error.OutOfMemory => EditLineError.OutOfMemory,
+        error.OutOfSpace => EditLineError.OutOfSpace,
+    };
+}
+
+/// Edit one logical line: delete `delete_count` characters at `offset` in
+/// the line and insert `text` there, then lay the line out again.
+///
+/// `row` is any screen row of the line (0 = oldest). `offset` is a 1-based
+/// display-cell position within the line, the coordinate `CSI > Pn $ G`
+/// takes: a character is deleted or inserted at its start, and an offset
+/// past the last character of a row continues on the next row's start.
+///
+/// Inserted text takes the terminal's current pen: its colors and attributes
+/// are the cursor's. A control character in `text` is ignored.
+///
+/// The line is re-wrapped under the terminal's current mode (plain or, with
+/// DEC 2049, at word boundaries). When it needs more rows than it has, rows
+/// are inserted below it; when it needs fewer, the spare rows are deleted.
+/// The rows below the line therefore shift by the change in row count, which
+/// is the only movement on the screen.
+pub fn editLine(
+    self: *Terminal,
+    row: u32,
+    offset: usize,
+    delete_count: usize,
+    text: []const u8,
+) EditLineError!void {
+    const screen = self.screens.active;
+    const pages = &screen.pages;
+    const cols: usize = self.cols;
+
+    var arena_state = std.heap.ArenaAllocator.init(self.gpa());
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const line = pages.logicalLineAt(row) catch return error.OutOfMemory;
+    if (line.start >= line.end) return error.NoLine;
+
+    // Read the line's characters in reading order.
+    var cells: std.ArrayList(LineCell) = .empty;
+    defer cells.deinit(arena);
+    {
+        var y = line.start;
+        while (y < line.end) : (y += 1) {
+            const pin = pages.pin(.{ .screen = .{ .y = y } }) orelse return error.NoLine;
+            const page = pin.node.page();
+            const rac = pin.rowAndCell();
+            const content: usize = @min(@as(usize, rac.row.content_cols), page.size.cols);
+            const row_cells = page.getCells(rac.row);
+            for (row_cells[0..content]) |*cell| {
+                if (cell.wide == .spacer_tail) continue;
+                var lc: LineCell = .{
+                    .cp = cell.codepoint(),
+                    .wide = cell.wide == .wide,
+                    .protected = cell.protected,
+                    .semantic = cell.semantic_content,
+                };
+                if (cell.hasStyling()) lc.style = page.styles.get(page.memory, cell.style_id).*;
+                if (cell.hasGrapheme()) {
+                    const cps = page.lookupGrapheme(cell).?;
+                    lc.grapheme = arena.dupe(u21, cps) catch return error.OutOfMemory;
+                }
+                if (cell.hyperlink) {
+                    const id = page.lookupHyperlink(cell).?;
+                    const entry = page.hyperlink_set.get(page.memory, id);
+                    const uri = entry.uri.slice(page.memory);
+                    const link_id: hyperlink.Hyperlink.Id = switch (entry.id) {
+                        .implicit => |v| .{ .implicit = v },
+                        .explicit => |s| .{ .explicit = arena.dupe(u8, s.slice(page.memory)) catch return error.OutOfMemory },
+                    };
+                    lc.hyperlink = .{
+                        .id = link_id,
+                        .uri = arena.dupe(u8, uri) catch return error.OutOfMemory,
+                    };
+                }
+                cells.append(arena, lc) catch return error.OutOfMemory;
+            }
+        }
+    }
+
+    // The offset counts display cells; find the character it names. An offset
+    // inside a wide character names that character (its head).
+    var cut: usize = cells.items.len;
+    {
+        const target = if (offset == 0) 0 else offset - 1;
+        var col: usize = 0;
+        for (cells.items, 0..) |c, i| {
+            if (col >= target) {
+                cut = i;
+                break;
+            }
+            col += c.columns();
+        }
+    }
+
+    // Delete first, then insert the new characters with the pen's style.
+    const del = @min(delete_count, cells.items.len - cut);
+    if (del > 0) {
+        for (0..del) |_| _ = cells.orderedRemove(cut);
+    }
+
+    {
+        const pen: LineCell = .{ .style = screen.cursor.style };
+        var it = (std.unicode.Utf8View.init(text) catch null) orelse return;
+        var cps = it.iterator();
+        var at = cut;
+        while (cps.nextCodepoint()) |cp| {
+            if (cp < 0x20 or cp == 0x7f) continue;
+            const width: usize = if (cp <= 0xFF) 1 else @intCast(unicode.table.get(cp).width);
+            if (width == 0) {
+                // A combining mark joins the character before it.
+                if (at > 0) {
+                    const prev = &cells.items[at - 1];
+                    var grown = arena.alloc(u21, prev.grapheme.len + 1) catch return error.OutOfMemory;
+                    @memcpy(grown[0..prev.grapheme.len], prev.grapheme);
+                    grown[prev.grapheme.len] = cp;
+                    prev.grapheme = grown;
+                }
+                continue;
+            }
+            var lc: LineCell = pen;
+            lc.cp = cp;
+            lc.wide = width == 2 and cols >= 2;
+            cells.insert(arena, at, lc) catch return error.OutOfMemory;
+            at += 1;
+        }
+    }
+
+    // Lay the line out under the current wrap mode. `laid` is the rows of
+    // character indexes, and `word_break` says the break after a row was
+    // made at a word boundary (DEC 2049) rather than mid-word.
+    const Laid = struct { cells: []const usize, word_break: bool = false };
+    var rows_of: std.ArrayList(Laid) = .empty;
+    defer rows_of.deinit(arena);
+    {
+        var current: std.ArrayList(usize) = .empty;
+        var col: usize = 0;
+        const word_wrap_on = self.modes.get(.word_wrap);
+        const boundaries = &self.word_wrap_boundaries;
+
+        var i: usize = 0;
+        while (i < cells.items.len) : (i += 1) {
+            const cw = cells.items[i].columns();
+            if (col + cw > cols and current.items.len > 0) {
+                var moved_word = false;
+                // Word wrap: move the word that would be split to the next
+                // row when this row holds a boundary to break after. A
+                // character that is itself a boundary is not a reason to
+                // move a word down: the break already falls between words.
+                if (word_wrap_on and !boundaries.contains(cells.items[i].cp)) {
+                    var b: usize = current.items.len;
+                    while (b > 0) {
+                        b -= 1;
+                        if (!boundaries.contains(cells.items[current.items[b]].cp)) continue;
+                        const moved = current.items[b + 1 ..];
+                        var next: std.ArrayList(usize) = .empty;
+                        next.appendSlice(arena, moved) catch return error.OutOfMemory;
+                        current.shrinkRetainingCapacity(b + 1);
+                        rows_of.append(arena, .{
+                            .cells = current.toOwnedSlice(arena) catch return error.OutOfMemory,
+                            .word_break = true,
+                        }) catch return error.OutOfMemory;
+                        current = next;
+                        col = 0;
+                        for (current.items) |ci| col += cells.items[ci].columns();
+                        moved_word = true;
+                        break;
+                    }
+                }
+                if (!moved_word) {
+                    rows_of.append(arena, .{
+                        .cells = current.toOwnedSlice(arena) catch return error.OutOfMemory,
+                    }) catch return error.OutOfMemory;
+                    current = .empty;
+                    col = 0;
+                }
+                // The moved word may itself fill the row; if the character
+                // still does not fit, the word takes its own row.
+                while (col + cw > cols and current.items.len > 0) {
+                    rows_of.append(arena, .{
+                        .cells = current.toOwnedSlice(arena) catch return error.OutOfMemory,
+                    }) catch return error.OutOfMemory;
+                    current = .empty;
+                    col = 0;
+                }
+            }
+            current.append(arena, i) catch return error.OutOfMemory;
+            col += cw;
+        }
+        if (current.items.len > 0 or rows_of.items.len == 0) {
+            rows_of.append(arena, .{
+                .cells = current.toOwnedSlice(arena) catch return error.OutOfMemory,
+            }) catch return error.OutOfMemory;
+        }
+    }
+
+    const old_rows: usize = line.end - line.start;
+    const new_rows: usize = rows_of.items.len;
+
+    // Grow the line first (inserting below it does not move its own rows),
+    // then trim the rows it no longer needs.
+    var have = old_rows;
+    while (have < new_rows) : (have += 1) {
+        // Insert at the row that follows the line's current last row, so the
+        // new row lands directly under the line.
+        const at: u32 = line.start + @as(u32, @intCast(have));
+        pages.insertRow(.{ .screen = .{ .y = at } }) catch |err| return editCapacity(err);
+    }
+    while (have > new_rows) : (have -= 1) {
+        const at: u32 = line.start + @as(u32, @intCast(have - 1));
+        pages.deleteRow(.{ .screen = .{ .y = at } }) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+        };
+    }
+
+    // Write each row back.
+    for (rows_of.items, 0..) |laid, k| {
+        const y: u32 = line.start + @as(u32, @intCast(k));
+        const wraps = k + 1 < new_rows;
+        self.writeLineRow(y, cells.items, laid.cells, wraps) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            error.OutOfSpace => return error.OutOfSpace,
+        };
+        const pin = pages.pin(.{ .screen = .{ .y = y } }) orelse continue;
+        const line_row = pin.rowAndCell().row;
+        line_row.wrap_continuation = k > 0;
+        line_row.word_wrap = wraps and laid.word_break;
+    }
+
+    pages.linesChanged();
+    screen.cursorReload();
+}
+
+fn writeLineRow(
+    self: *Terminal,
+    screen_y: u32,
+    cells: []const LineCell,
+    indexes: []const usize,
+    wraps: bool,
+) error{ OutOfMemory, OutOfSpace }!void {
+    const screen = self.screens.active;
+    const pages = &screen.pages;
+
+    const Retry = union(enum) {
+        /// Grow this capacity dimension of the page.
+        grow: PageList.IncreaseCapacity,
+        /// Rehash the page's sets at their current capacity.
+        rehash,
+    };
+
+    var attempt: usize = 0;
+    while (true) : (attempt += 1) {
+        if (attempt > 64) return error.OutOfSpace;
+        const pin = pages.pin(.{ .screen = .{ .y = screen_y } }) orelse return error.OutOfSpace;
+        const page = pin.node.page();
+        const row = page.getRow(pin.y);
+        // Clears and releases whatever a failed attempt wrote.
+        page.resetRow(row);
+        row.dirty = true;
+
+        var x: usize = 0;
+        var retry: ?Retry = null;
+        for (indexes) |ci| {
+            const lc = cells[ci];
+            if (x >= page.size.cols) break;
+
+            // A wide character needs its head and its spacer to fit.
+            if (lc.wide and x + 1 >= page.size.cols) break;
+            const width: usize = if (lc.wide) 2 else 1;
+
+            var cell: Cell = @bitCast(@as(u64, 0));
+            cell.content_tag = .codepoint;
+            cell.content = .{ .codepoint = .{ .data = lc.cp } };
+            cell.wide = if (width == 2) .wide else .narrow;
+            cell.protected = lc.protected;
+            cell.semantic_content = lc.semantic;
+
+            if (!lc.style.default()) {
+                const id = page.styles.add(page.memory, lc.style) catch |err| switch (err) {
+                    error.OutOfMemory => {
+                        retry = .{ .grow = .styles };
+                        break;
+                    },
+                    error.NeedsRehash => {
+                        retry = .rehash;
+                        break;
+                    },
+                };
+                cell.style_id = id;
+                row.styled = true;
+            }
+
+            const dst = &page.getCells(row)[x];
+            // From here on the cell holds the style reference, so a retry's
+            // resetRow releases it.
+            dst.* = cell;
+
+            if (lc.hyperlink) |link| {
+                const hid = page.insertHyperlink(link) catch |err| switch (err) {
+                    error.StringsOutOfMemory => {
+                        retry = .{ .grow = .string_bytes };
+                        break;
+                    },
+                    error.SetOutOfMemory => {
+                        retry = .{ .grow = .hyperlink_bytes };
+                        break;
+                    },
+                    error.SetNeedsRehash => {
+                        retry = .rehash;
+                        break;
+                    },
+                };
+                page.setHyperlink(row, dst, hid) catch {
+                    page.hyperlink_set.release(page.memory, hid);
+                    retry = .{ .grow = .hyperlink_bytes };
+                    break;
+                };
+            }
+
+            if (lc.grapheme.len > 0) {
+                page.setGraphemes(row, dst, lc.grapheme) catch {
+                    retry = .{ .grow = .grapheme_bytes };
+                    break;
+                };
+            }
+
+            if (width == 2) {
+                var spacer: Cell = @bitCast(@as(u64, 0));
+                spacer.wide = .spacer_tail;
+                spacer.style_id = cell.style_id;
+                if (cell.style_id != style.default_id) {
+                    page.styles.use(page.memory, cell.style_id);
+                }
+                page.getCells(row)[x + 1] = spacer;
+            }
+            x += width;
+        }
+
+        if (retry) |r| {
+            const adjustment: ?PageList.IncreaseCapacity = switch (r) {
+                .grow => |v| v,
+                .rehash => null,
+            };
+            _ = screen.increaseCapacity(pin.node, adjustment) catch |err| switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                error.OutOfSpace => return error.OutOfSpace,
+            };
+            continue;
+        }
+
+        row.content_cols = @intCast(@min(x, page.size.cols));
+        row.wrap = wraps;
+        row.word_wrap = false;
+        return;
+    }
+}
+
 /// Erase the display.
 pub fn eraseDisplay(
     self: *Terminal,
@@ -18648,3 +19032,142 @@ test "Terminal: eraseDisplay complete at prompt not on last row scrolls" {
 
     try testing.expect(t.screens.active.pages.total_rows > t.screens.active.pages.rows);
 }
+
+test "Terminal: editLine inserts characters into a history line" {
+    const alloc = testing.allocator;
+    var t = try init(testing.io, alloc, .{ .rows = 3, .cols = 10, .max_scrollback_lines = 100 });
+    defer t.deinit(alloc);
+
+    for ("hello") |c| try t.print(c);
+    try t.linefeed();
+    t.carriageReturn();
+    for ("world") |c| try t.print(c);
+    try t.linefeed();
+    t.carriageReturn();
+
+    // The line holding "hello" is the first screen row.
+    try t.editLine(0, 2, 0, "XX");
+    const str = try t.plainString(alloc);
+    defer alloc.free(str);
+    try testing.expectEqualStrings("hXXello\nworld", str);
+}
+
+test "Terminal: editLine deletes characters from a line" {
+    const alloc = testing.allocator;
+    var t = try init(testing.io, alloc, .{ .rows = 3, .cols = 10, .max_scrollback_lines = 100 });
+    defer t.deinit(alloc);
+
+    for ("hello") |c| try t.print(c);
+    try t.linefeed();
+    t.carriageReturn();
+    for ("world") |c| try t.print(c);
+    try t.linefeed();
+    t.carriageReturn();
+
+    // Offset 2 is the second character; deleting one removes the "e".
+    try t.editLine(0, 2, 1, "");
+    const str = try t.plainString(alloc);
+    defer alloc.free(str);
+    try testing.expectEqualStrings("hllo\nworld", str);
+}
+
+test "Terminal: editLine grows a line that re-wraps to a second row" {
+    const alloc = testing.allocator;
+    var t = try init(testing.io, alloc, .{ .rows = 6, .cols = 5, .max_scrollback_lines = 100 });
+    defer t.deinit(alloc);
+
+    for ("ABCDE") |c| try t.print(c);
+    try t.linefeed();
+    t.carriageReturn();
+    for ("FGH") |c| try t.print(c);
+    try t.linefeed();
+    t.carriageReturn();
+
+    // The first line fills its row exactly. Inserting one character makes it
+    // six columns over two rows, and the line below moves down one row.
+    try t.editLine(0, 1, 0, "Z");
+    // Growing the line pushed the top row into scrollback, so read the whole
+    // screen rather than the active viewport.
+    const str = try t.screens.active.dumpStringAlloc(alloc, .{ .screen = .{} });
+    defer alloc.free(str);
+    try testing.expectEqualStrings("ZABCD\nE\nFGH", str);
+    const line = try t.screens.active.pages.logicalLineAt(0);
+    try testing.expectEqual(@as(u32, 0), line.start);
+    try testing.expectEqual(@as(u32, 2), line.end);
+    try testing.expect(t.screens.active.pages.pin(.{ .screen = .{ .y = 0 } }).?.rowAndCell().row.wrap);
+    try testing.expect(t.screens.active.pages.pin(.{ .screen = .{ .y = 1 } }).?.rowAndCell().row.wrap_continuation);
+    try testing.expect(!t.screens.active.pages.pin(.{ .screen = .{ .y = 1 } }).?.rowAndCell().row.wrap);
+    try testing.expect(!t.screens.active.pages.pin(.{ .screen = .{ .y = 2 } }).?.rowAndCell().row.wrap_continuation);
+}
+
+test "Terminal: editLine shrinks a wrapped line by deleting its rows" {
+    const alloc = testing.allocator;
+    var t = try init(testing.io, alloc, .{ .rows = 6, .cols = 5, .max_scrollback_lines = 100 });
+    defer t.deinit(alloc);
+
+    // "ABCDEFGH" wraps over 2 rows; "XY" is the line below.
+    for ("ABCDEFGH") |c| try t.print(c);
+    try t.linefeed();
+    t.carriageReturn();
+    for ("XY") |c| try t.print(c);
+    try t.linefeed();
+    t.carriageReturn();
+
+    // Delete "FGH" at offset 6: the line becomes "ABCDE", fits on one row,
+    // and the line below moves up.
+    try t.editLine(0, 6, 3, "");
+    const str = try t.plainString(alloc);
+    defer alloc.free(str);
+    try testing.expectEqualStrings("ABCDE\nXY", str);
+    const line = try t.screens.active.pages.logicalLineAt(0);
+    try testing.expectEqual(@as(u32, 0), line.start);
+    try testing.expectEqual(@as(u32, 1), line.end);
+    try testing.expect(!t.screens.active.pages.pin(.{ .screen = .{ .y = 0 } }).?.rowAndCell().row.wrap);
+    try testing.expect(!t.screens.active.pages.pin(.{ .screen = .{ .y = 1 } }).?.rowAndCell().row.wrap_continuation);
+}
+
+test "Terminal: editLine inserted cells take the current pen style" {
+    const alloc = testing.allocator;
+    var t = try init(testing.io, alloc, .{ .rows = 3, .cols = 10, .max_scrollback_lines = 100 });
+    defer t.deinit(alloc);
+
+    for ("hello") |c| try t.print(c);
+    try t.linefeed();
+    t.carriageReturn();
+    for ("world") |c| try t.print(c);
+    try t.linefeed();
+    t.carriageReturn();
+
+    // Set a pen style with a foreground color.
+    t.screens.active.cursor.style = .{ .fg_color = .{ .rgb = .{ .r = 1, .g = 2, .b = 3 } } };
+    try t.screens.active.manualStyleUpdate();
+
+    try t.editLine(0, 2, 0, "X");
+    const pin = t.screens.active.pages.pin(.{ .screen = .{ .y = 0, .x = 1 } }).?;
+    const page = pin.node.page();
+    const cell = pin.rowAndCell().cell.*;
+    try testing.expect(cell.hasStyling());
+    const got = page.styles.get(page.memory, cell.style_id).*;
+    try testing.expectEqual(@as(u8, 1), got.fg_color.rgb.r);
+    try testing.expectEqual(@as(u8, 2), got.fg_color.rgb.g);
+    try testing.expectEqual(@as(u8, 3), got.fg_color.rgb.b);
+
+    // The other cells keep the default style.
+    const other = t.screens.active.pages.pin(.{ .screen = .{ .y = 0, .x = 0 } }).?.rowAndCell().cell.*;
+    try testing.expect(!other.hasStyling());
+}
+
+test "Terminal: editLine edits a line in the active area" {
+    const alloc = testing.allocator;
+    var t = try init(testing.io, alloc, .{ .rows = 4, .cols = 10, .max_scrollback_lines = 100 });
+    defer t.deinit(alloc);
+
+    for ("hello") |c| try t.print(c);
+    // Cursor is on the same row, after "hello". Asking to edit this line
+    // inserts inside it without moving the cursor's row.
+    try t.editLine(0, 2, 0, "XX");
+    const str = try t.plainString(alloc);
+    defer alloc.free(str);
+    try testing.expectEqualStrings("hXXello", str);
+}
+
