@@ -24,6 +24,7 @@ const hyperlink = @import("hyperlink.zig");
 const glyph = @import("apc/glyph.zig");
 const kitty = @import("kitty.zig");
 const osc = @import("osc.zig");
+const markspkg = @import("marks.zig");
 const point = @import("point.zig");
 const sgr = @import("sgr.zig");
 const Tabstops = @import("Tabstops.zig");
@@ -4072,6 +4073,8 @@ pub fn deleteLogicalLines(self: *Terminal, count_req: usize) void {
     var i: usize = 0;
     while (i < count) : (i += 1) {
         const line = screen.pages.logicalLineAt(screen.cursorScreenRow()) catch break;
+        // A mark on a deleted line is lost: the line left the terminal.
+        screen.dropMarksInScreenRows(line.start, line.end);
         var remaining: usize = line.end - line.start;
         while (remaining > 0) : (remaining -= 1) {
             screen.pages.deleteRow(.{ .screen = .{ .x = 0, .y = line.start } }) catch break;
@@ -4139,7 +4142,239 @@ pub fn setLogicalPos(self: *Terminal, row_req: i16, col_req: usize) void {
     self.setCursorInLogicalLine(lines[idx], col_req);
 }
 
-/// The index of the logical line that holds screen row `y`.
+/// Handle an OSC 7502 indexed-marks command: set, go, query, interrogate.
+///
+/// Marks live on the primary screen. On the alternate screen a set or go is
+/// a no-op and a query reports absence; the primary screen's marks stay
+/// intact for when it returns.
+///
+/// Queries and interrogations produce a reply, which this returns as bytes
+/// for the caller to write to the PTY (`writeMarkReply` in the handler).
+pub fn markCommand(self: *Terminal, cmd: osc.Command.IndexedMarks) MarkReply {
+    const screen = self.screens.get(.primary) orelse return .none;
+    // A mark whose line was pruned from the scrollback, a delete that
+    // shortened the screen, or a reset is gone for good. Drop those before
+    // answering so the list never grows with dead entries.
+    screen.pruneGarbageMarks();
+    const on_primary = self.screens.active_key == .primary;
+
+    switch (cmd) {
+        .set => |s| {
+            if (!on_primary) return .none;
+            self.markSet(screen, s) catch |err| {
+                log.warn("indexed mark set failed err={}", .{err});
+            };
+            return .none;
+        },
+
+        .go => |g| {
+            if (!on_primary) return .none;
+            self.markGo(screen, g);
+            return .none;
+        },
+
+        .query => |q| {
+            if (on_primary) {
+                if (screen.marks.find(q.tag)) |i| {
+                    if (self.markPosition(screen, i)) |pos| {
+                        return .{ .query = .{
+                            .tag = q.tag,
+                            .position = pos,
+                            .terminator = q.terminator,
+                        } };
+                    }
+                }
+            }
+            return .{ .query = .{
+                .tag = q.tag,
+                .position = null,
+                .terminator = q.terminator,
+            } };
+        },
+
+        .interrogate => |q| {
+            if (on_primary) {
+                const found = self.markExtreme(screen, q.first);
+                return .{ .interrogate = .{
+                    .first = q.first,
+                    .found = if (found) |f| .{ .tag = f.tag, .position = f.pos } else null,
+                    .terminator = q.terminator,
+                } };
+            }
+            return .{ .interrogate = .{
+                .first = q.first,
+                .found = null,
+                .terminator = q.terminator,
+            } };
+        },
+    }
+}
+
+/// The reply an indexed-marks command produces, if any. The tag slices point
+/// into parser memory that is valid until the next parser call, so the
+/// handler must format the reply before then.
+pub const MarkReply = union(enum) {
+    none,
+    query: struct {
+        tag: []const u8,
+        position: ?markspkg.Position,
+        terminator: osc.Terminator,
+    },
+    interrogate: struct {
+        first: bool,
+        found: ?struct {
+            tag: []const u8,
+            position: markspkg.Position,
+        },
+        terminator: osc.Terminator,
+    },
+};
+
+/// Set (or move) a mark to the position the command names, or to the cursor
+/// when it names no position. Moving an existing tag updates its pin rather
+/// than adding a second mark.
+fn markSet(
+    self: *Terminal,
+    screen: *Screen,
+    s: osc.marks.Set,
+) Allocator.Error!void {
+    const pin: PageList.Pin = if (s.position) |p|
+        self.markCellAt(screen, p) orelse return
+    else
+        self.screens.active.cursor.page_pin.*;
+
+    if (screen.marks.find(s.tag)) |i| {
+        const m = &screen.marks.items.items[i];
+        m.pin.* = pin;
+        // The tag buffer keeps its old bytes; a new tag is only allocated
+        // for a new mark.
+        return;
+    }
+
+    const tag = try self.gpa().dupe(u8, s.tag);
+    errdefer self.gpa().free(tag);
+    const tracked = try screen.pages.trackPin(pin);
+    errdefer screen.pages.untrackPin(tracked);
+    try screen.marks.items.append(self.gpa(), .{ .tag = tag, .pin = tracked });
+}
+
+/// A pin at the cell the `$ H`-style position names, clamped to the screen
+/// the way `$ H` clamps. Null when the screen has no lines.
+fn markCellAt(self: *Terminal, screen: *Screen, p: osc.marks.Position) ?PageList.Pin {
+    const lines = screen.pages.logicalLines() catch return null;
+    if (lines.len == 0) return null;
+
+    const idx = self.markLineIndex(lines, p.line) orelse return null;
+    const cell = self.logicalCellAt(lines[idx], p.offset) orelse return null;
+    const pin = screen.pages.pin(.{ .screen = .{
+        .x = @intCast(cell.x),
+        .y = cell.screen_row,
+    } }) orelse return null;
+    return pin;
+}
+
+/// The logical-line index a `$ H`-style `Pr` address names: 1 is the top
+/// line of the scrolling region, 0 the line above it, negative into the
+/// scrollback, clamped at the oldest line and at the region's bottom.
+fn markLineIndex(
+    self: *Terminal,
+    lines: []const PageList.LogicalLine,
+    pr: i16,
+) ?usize {
+    const screen = self.screens.active;
+    const active_top = screen.pages.activeTopRow();
+    const region_top: u32 = active_top + @as(u32, @intCast(self.scrolling_region.top));
+    const region_bottom: u32 = active_top + @as(u32, @intCast(self.scrolling_region.bottom));
+    const top_idx = lineIndexAt(lines, region_top);
+    const bottom_idx = lineIndexAt(lines, region_bottom);
+
+    const raw: i64 = @as(i64, @intCast(top_idx)) + (@as(i64, pr) - 1);
+    return @intCast(std.math.clamp(raw, 0, @as(i64, @intCast(bottom_idx))));
+}
+
+/// Move the cursor to a mark, at the mark's own cell or at an explicit
+/// display-cell offset within the mark's logical line.
+fn markGo(self: *Terminal, screen: *Screen, g: osc.marks.Go) void {
+    const i = screen.marks.find(g.tag) orelse return;
+    const pin = screen.marks.items.items[i].pin;
+    if (pin.garbage) return;
+
+    const here = screen.pages.pointFromPin(.screen, pin.*) orelse return;
+    const here_y = here.coord().y;
+
+    if (g.offset == 0) {
+        // The mark's own cell: place the cursor on it.
+        screen.cursorAbsolute(pin.x, screen.screenRowToActive(here_y));
+        screen.cursor.pending_wrap = false;
+        return;
+    }
+
+    const lines = screen.pages.logicalLines() catch return;
+    const line = lines[lineIndexAt(lines, here_y)];
+    const cell = self.logicalCellAt(line, g.offset) orelse return;
+    screen.cursorAbsolute(
+        @intCast(cell.x),
+        screen.screenRowToActive(cell.screen_row),
+    );
+    screen.cursor.pending_wrap = cell.pending_wrap;
+}
+
+/// The position of the mark at `mark_index`, in the `$ H` numbering and display
+/// offset. Null when the mark is garbage or its screen row is gone.
+fn markPosition(self: *Terminal, screen: *Screen, mark_index: usize) ?markspkg.Position {
+    const m = screen.marks.items.items[mark_index];
+    if (m.pin.garbage) return null;
+
+    const here = screen.pages.pointFromPin(.screen, m.pin.*) orelse return null;
+    const here_y = here.coord().y;
+    const lines = screen.pages.logicalLines() catch return null;
+    const idx = lineIndexAt(lines, here_y);
+
+    // The line address: `$ H` counts from the top of the scrolling region.
+    const active_top = screen.pages.activeTopRow();
+    const region_top: u32 = active_top + @as(u32, @intCast(self.scrolling_region.top));
+    const top_idx = lineIndexAt(lines, region_top);
+
+    const line_addr: i64 = @as(i64, @intCast(idx)) - @as(i64, @intCast(top_idx)) + 1;
+    return .{
+        .line = @intCast(std.math.clamp(
+            line_addr,
+            std.math.minInt(i16),
+            std.math.maxInt(i16),
+        )),
+        .offset = self.logicalOffsetOf(lines[idx], here_y, m.pin.x),
+    };
+}
+
+/// The topmost (first) or bottommost (last) live mark, by screen row and
+/// then by column. Null when there are no live marks.
+fn markExtreme(self: *Terminal, screen: *Screen, first: bool) ?struct {
+    tag: []const u8,
+    pos: markspkg.Position,
+} {
+    var best: ?usize = null;
+    var best_y: u32 = 0;
+    var best_x: usize = 0;
+    for (screen.marks.items.items, 0..) |m, i| {
+        if (m.pin.garbage) continue;
+        const here = screen.pages.pointFromPin(.screen, m.pin.*) orelse continue;
+        const here_y = here.coord().y;
+        if (best != null) {
+            const better = if (first)
+                (here_y < best_y or (here_y == best_y and m.pin.x < best_x))
+            else
+                (here_y > best_y or (here_y == best_y and m.pin.x > best_x));
+            if (!better) continue;
+        }
+        best = i;
+        best_y = here_y;
+        best_x = m.pin.x;
+    }
+    const i = best orelse return null;
+    const pos = self.markPosition(screen, i) orelse return null;
+    return .{ .tag = screen.marks.items.items[i].tag, .pos = pos };
+}
+
 fn lineIndexAt(lines: []const PageList.LogicalLine, y: u32) usize {
     var lo: usize = 0;
     var hi: usize = lines.len;
@@ -4174,6 +4409,26 @@ fn setCursorInLogicalLine(
 ) void {
     const screen = self.screens.active;
     const cursor = &screen.cursor;
+    const target = self.logicalCellAt(line, col_req) orelse return;
+    const target_active = screen.screenRowToActive(target.screen_row);
+    screen.cursorAbsolute(@intCast(target.x), target_active);
+    cursor.pending_wrap = target.pending_wrap;
+}
+
+/// The screen row and column a 1-based display-cell offset within a logical
+/// line lands on. An offset on a wide character's spacer resolves to the
+/// head; an offset past the final row's content stays on the line's last row.
+///
+/// The column returned is the grid column, which is one past the last column
+/// of the row when the offset lands at the pending-wrap position; callers
+/// that place the cursor turn that into pending wrap. Null when the line has
+/// no rows.
+pub fn logicalCellAt(
+    self: *Terminal,
+    line: PageList.LogicalLine,
+    col_req: usize,
+) ?struct { screen_row: u32, x: usize, pending_wrap: bool } {
+    const screen = self.screens.active;
     const bottom: u32 = screen.pages.activeTopRow() +
         @as(u32, @intCast(self.scrolling_region.bottom));
     const left: usize = self.scrolling_region.left;
@@ -4189,7 +4444,8 @@ fn setCursorInLogicalLine(
     var target_y: u32 = line.start;
     var col: usize = 0;
     while (true) {
-        const row = self.pinAtScreenRow(target_y).?.rowAndCell().row;
+        const pin = self.pinAtScreenRow(target_y) orelse return null;
+        const row = pin.rowAndCell().row;
         const content: usize = @min(@as(usize, row.content_cols), width);
         if (target_y >= last) {
             // The final row absorbs any offset at or past its content.
@@ -4204,20 +4460,16 @@ fn setCursorInLogicalLine(
         target_y += 1;
     }
 
-    const target_active = screen.screenRowToActive(target_y);
-
     // An insertion point past the last cell of a full row is the pending
     // wrap position: the next printable character wraps to the following
     // row rather than overwriting the cell.
     if (col >= width) {
-        screen.cursorAbsolute(@intCast(left + width - 1), target_active);
-        cursor.pending_wrap = true;
-        return;
+        return .{ .screen_row = target_y, .x = left + width - 1, .pending_wrap = true };
     }
 
-    var x_off = col;
     // A wide cell covers two columns; its spacer tail has no cursor
     // position of its own, so an offset landing on it resolves to the head.
+    var x_off = col;
     if (x_off > 0) {
         const pin = self.pinAtScreenRow(target_y).?;
         const cells = pin.cells(.all);
@@ -4225,8 +4477,29 @@ fn setCursorInLogicalLine(
             x_off -= 1;
         }
     }
-    screen.cursorAbsolute(@intCast(left + x_off), target_active);
-    cursor.pending_wrap = false;
+    return .{ .screen_row = target_y, .x = left + x_off, .pending_wrap = false };
+}
+
+/// The 1-based display-cell offset of a grid cell within its logical line,
+/// the inverse of `logicalCellAt`. Offsets count the content cells of each
+/// row the line spans before the row holding the cell.
+pub fn logicalOffsetOf(
+    self: *Terminal,
+    line: PageList.LogicalLine,
+    screen_row: u32,
+    x: usize,
+) usize {
+    const left: usize = self.scrolling_region.left;
+    const width: usize = @min(@as(usize, self.scrolling_region.right), @as(usize, self.cols - 1)) - left + 1;
+    var offset: usize = 0;
+    var y: u32 = line.start;
+    while (y < screen_row and y + 1 < line.end) : (y += 1) {
+        const pin = self.pinAtScreenRow(y) orelse break;
+        const row = pin.rowAndCell().row;
+        offset += @min(@as(usize, row.content_cols), width);
+    }
+    const in_row = @min(if (x >= left) x - left else 0, width);
+    return offset + in_row + 1;
 }
 
 /// A character of a logical line, detached from the page it came from so the
@@ -19392,4 +19665,143 @@ test "Terminal: logical line insert and delete" {
         defer alloc.free(str);
         try testing.expectEqualStrings("aa\nbb\ncc", str);
     }
+}
+
+test "Terminal: indexed marks set, query and go in the scrollback" {
+    const alloc = testing.allocator;
+    var t = try init(testing.io, alloc, .{
+        .rows = 3,
+        .cols = 10,
+        .max_scrollback_lines = 100,
+    });
+    defer t.deinit(alloc);
+
+    var stream = t.vtStream();
+    defer stream.deinit();
+
+    // Five lines on a three-row screen: rows 0 and 1 are scrollback, rows 2-4
+    // are the active area. "two" is screen row 1, active row -1.
+    stream.nextSlice("one\r\ntwo\r\nthree\r\nfour\r\nfive");
+
+    // Set a mark on "two" at its second cell through the $ H numbering:
+    // Pr = 0 is the line above the region (row 1), Pc = 2.
+    stream.nextSlice("\x1b]7502;S;two;0;2\x1b\\");
+
+    // Query it: the reply carries the same address and offset.
+    const reply = t.markCommand(.{ .query = .{ .tag = "two", .terminator = .st } });
+    try testing.expect(reply == .query);
+    try testing.expect(reply.query.position != null);
+    try testing.expectEqual(@as(i16, 0), reply.query.position.?.line);
+    try testing.expectEqual(@as(usize, 2), reply.query.position.?.offset);
+
+    // Move the cursor away, then go to the mark.
+    stream.nextSlice("\x1b[>1;1$H");
+    try testing.expectEqual(@as(size.RowInt, 0), t.screens.active.cursor.y);
+    stream.nextSlice("\x1b]7502;G;two\x1b\\");
+    try testing.expectEqual(@as(u32, 1), t.screens.active.cursorScreenRow());
+    try testing.expectEqual(@as(size.CellCountInt, 1), t.screens.active.cursor.x);
+}
+
+test "Terminal: an indexed mark follows its text when rows are inserted above it" {
+    const alloc = testing.allocator;
+    var t = try init(testing.io, alloc, .{
+        .rows = 4,
+        .cols = 10,
+        .max_scrollback_lines = 100,
+    });
+    defer t.deinit(alloc);
+
+    var stream = t.vtStream();
+    defer stream.deinit();
+    stream.nextSlice("aa\r\nbb\r\ncc");
+
+    // Mark the line "bb" at its first cell (region line 2).
+    stream.nextSlice("\x1b]7502;S;here;2;1\x1b\\");
+
+    // Insert a blank logical line above it: the mark stays with "bb".
+    stream.nextSlice("\x1b[>2;1$H\x1b[>1$L");
+
+    stream.nextSlice("\x1b]7502;G;here\x1b\\");
+    const str = try t.screens.active.dumpStringAlloc(alloc, .{ .screen = .{} });
+    defer alloc.free(str);
+    // Cursor sits on "bb", which is now the third line.
+    try testing.expectEqual(@as(u32, 2), t.screens.active.cursorScreenRow());
+    try testing.expectEqualStrings("aa\n\nbb\ncc", str);
+}
+
+test "Terminal: indexed marks are absent on the alternate screen" {
+    const alloc = testing.allocator;
+    var t = try init(testing.io, alloc, .{
+        .rows = 3,
+        .cols = 10,
+        .max_scrollback_lines = 100,
+    });
+    defer t.deinit(alloc);
+
+    var stream = t.vtStream();
+    defer stream.deinit();
+    stream.nextSlice("aa\r\nbb");
+
+    // Set a mark on the primary screen, switch to the alternate screen and
+    // check that setting and querying there leave no mark.
+    stream.nextSlice("\x1b]7502;S;mainline\x1b\\");
+    stream.nextSlice("\x1b[?1049h");
+    try testing.expect(t.screens.active_key == .alternate);
+    stream.nextSlice("\x1b]7502;S;alt\x1b\\");
+
+    const alt_reply = t.markCommand(.{ .query = .{ .tag = "mainline", .terminator = .st } });
+    try testing.expect(alt_reply == .query);
+    try testing.expect(alt_reply.query.position == null);
+    const alt_mark = t.markCommand(.{ .query = .{ .tag = "alt", .terminator = .st } });
+    try testing.expect(alt_mark.query.position == null);
+
+    // Back on the primary screen the original mark is still there.
+    stream.nextSlice("\x1b[?1049l");
+    const back = t.markCommand(.{ .query = .{ .tag = "mainline", .terminator = .st } });
+    try testing.expect(back.query.position != null);
+}
+
+test "Terminal: an indexed mark is lost when its line is deleted" {
+    const alloc = testing.allocator;
+    var t = try init(testing.io, alloc, .{
+        .rows = 4,
+        .cols = 10,
+        .max_scrollback_lines = 100,
+    });
+    defer t.deinit(alloc);
+
+    var stream = t.vtStream();
+    defer stream.deinit();
+    stream.nextSlice("aa\r\nbb\r\ncc");
+    stream.nextSlice("\x1b]7502;S;gone;2;1\x1b\\");
+
+    // Delete the marked line with CSI > 1 $ M.
+    stream.nextSlice("\x1b[>2;1$H\x1b[>1$M");
+
+    const reply = t.markCommand(.{ .query = .{ .tag = "gone", .terminator = .st } });
+    try testing.expect(reply == .query);
+    try testing.expect(reply.query.position == null);
+}
+
+test "Terminal: interrogate reports the first and last mark" {
+    const alloc = testing.allocator;
+    var t = try init(testing.io, alloc, .{
+        .rows = 4,
+        .cols = 10,
+        .max_scrollback_lines = 100,
+    });
+    defer t.deinit(alloc);
+
+    var stream = t.vtStream();
+    defer stream.deinit();
+    stream.nextSlice("aa\r\nbb\r\ncc\r\ndd");
+    stream.nextSlice("\x1b]7502;S;first;1;1\x1b\\");
+    stream.nextSlice("\x1b]7502;S;last;4;2\x1b\\");
+
+    const first = t.markCommand(.{ .interrogate = .{ .first = true, .terminator = .st } });
+    try testing.expect(first == .interrogate);
+    try testing.expectEqualStrings("first", first.interrogate.found.?.tag);
+
+    const last = t.markCommand(.{ .interrogate = .{ .first = false, .terminator = .st } });
+    try testing.expectEqualStrings("last", last.interrogate.found.?.tag);
 }

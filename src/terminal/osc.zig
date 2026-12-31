@@ -20,6 +20,7 @@ const encoding = @import("osc/encoding.zig");
 pub const color = parsers.color;
 pub const semantic_prompt = parsers.semantic_prompt;
 pub const program_status = parsers.program_status;
+pub const marks = parsers.marks;
 pub const hierarchical_context = parsers.hierarchical_context;
 
 const log = std.log.scoped(.osc);
@@ -178,6 +179,11 @@ pub const Command = union(Key) {
     /// terminal supports the protocol. See `ProgramStatus`.
     program_status: ProgramStatus,
 
+    /// Indexed marks (OSC 7502). A program tags a position in the scrollback
+    /// with a short string and later asks where it is or moves the cursor to
+    /// it. See `IndexedMarks`.
+    indexed_marks: IndexedMarks,
+
     pub const SemanticPrompt = parsers.semantic_prompt.Command;
     pub const HierarchicalContext = parsers.hierarchical_context.Command;
 
@@ -188,6 +194,8 @@ pub const Command = union(Key) {
     pub const KittyDesktopNotification = parsers.kitty_desktop_notification.OSC;
 
     pub const ProgramStatus = parsers.program_status.Command;
+
+    pub const IndexedMarks = parsers.marks.Command;
 
     pub const Key = LibEnum(
         lib.target,
@@ -222,6 +230,7 @@ pub const Command = union(Key) {
             "kitty_desktop_notification",
             "unknown",
             "program_status",
+            "indexed_marks",
         },
     );
 
@@ -468,6 +477,7 @@ pub const Parser = struct {
         @"75",
         @"750",
         @"7501",
+        @"7502",
         @"77",
         @"99",
         @"104",
@@ -556,6 +566,7 @@ pub const Parser = struct {
             .hierarchical_context,
             .unknown,
             .program_status,
+            .indexed_marks,
             => {},
         }
 
@@ -1001,10 +1012,13 @@ pub const Parser = struct {
 
             .@"750" => switch (c) {
                 '1' => self.state = .@"7501",
+                '2' => self.state = .@"7502",
                 else => self.unknownOrInvalid(c),
             },
 
-            .@"7501" => switch (c) {
+            .@"7501",
+            .@"7502",
+            => switch (c) {
                 ';' => self.captureTrailing(.allocating),
                 else => self.unknownOrInvalid(c),
             },
@@ -1176,6 +1190,8 @@ pub const Parser = struct {
             .@"99" => parsers.kitty_desktop_notification.parse(self, terminator_ch),
 
             .@"7501" => parsers.program_status.parse(self, terminator_ch),
+
+            .@"7502" => parsers.marks.parse(self, terminator_ch),
 
             .@"133" => parsers.semantic_prompt.parse(self, terminator_ch),
 

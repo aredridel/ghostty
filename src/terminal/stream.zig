@@ -153,6 +153,9 @@ pub const Action = union(Key) {
     request_xt_checksum: xt_checksum.Request,
     xt_checksum_extension: XtChecksumExtension,
     program_status: ProgramStatus,
+    /// Indexed marks (OSC 7502): tag a position in the scrollback, ask where
+    /// it is, or move the cursor to it.
+    indexed_marks: IndexedMarks,
     soft_reset,
     set_word_wrap_boundaries: SetWordWrapBoundaries,
     query_word_wrap_boundaries,
@@ -268,6 +271,7 @@ pub const Action = union(Key) {
             "request_xt_checksum",
             "xt_checksum_extension",
             "program_status",
+            "indexed_marks",
             "soft_reset",
             "set_word_wrap_boundaries",
             "query_word_wrap_boundaries",
@@ -538,6 +542,8 @@ pub const Action = union(Key) {
     pub const KittyDnd = osc.Command.KittyDndProtocol;
 
     pub const ProgramStatus = osc.Command.ProgramStatus;
+
+    pub const IndexedMarks = osc.Command.IndexedMarks;
 };
 
 /// A CSI parameter that may carry a minus sign: value `v` is negative when
@@ -2996,6 +3002,10 @@ pub fn Stream(comptime H: type) type {
 
                 .program_status => |v| {
                     self.handler.vt(.program_status, v);
+                },
+
+                .indexed_marks => |v| {
+                    self.handler.vt(.indexed_marks, v);
                 },
 
                 .unknown => |v| {

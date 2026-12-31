@@ -789,6 +789,7 @@ pub const Handler = struct {
             .report_pwd => try self.reportPwd(value.url),
             .progress_report => self.progressReport(value),
             .program_status => self.programStatus(value),
+            .indexed_marks => self.indexedMarks(value),
             .resize_window => self.resizeWindow(value),
             .xtversion => self.reportXtversion(),
             .request_xt_checksum => self.reportXtChecksum(value),
@@ -1002,6 +1003,51 @@ pub const Handler = struct {
     ) void {
         const func = self.effects.program_status orelse return;
         func(self, report);
+    }
+
+    /// OSC 7502 indexed marks: set, go, query, interrogate. Sets and gos
+    /// change terminal state; queries and interrogations write their reply
+    /// to the PTY.
+    fn indexedMarks(self: *Handler, cmd: osc.Command.IndexedMarks) void {
+        const reply_res = self.terminal.markCommand(cmd);
+        switch (reply_res) {
+            .none => {},
+
+            .query => |q| {
+                var buf: [256]u8 = undefined;
+                const written = if (q.position) |pos|
+                    std.fmt.bufPrint(
+                        &buf,
+                        "\x1b]7502;Q;{s};{d};{d}{s}",
+                        .{ q.tag, pos.line, pos.offset, q.terminator.string() },
+                    ) catch return
+                else
+                    std.fmt.bufPrint(
+                        &buf,
+                        "\x1b]7502;Q;{s}{s}",
+                        .{ q.tag, q.terminator.string() },
+                    ) catch return;
+                self.writePty(written);
+            },
+
+            .interrogate => |q| {
+                var buf: [256]u8 = undefined;
+                const which: []const u8 = if (q.first) "1" else "-1";
+                const written = if (q.found) |f|
+                    std.fmt.bufPrint(
+                        &buf,
+                        "\x1b]7502;?;{s};{s};{d};{d}{s}",
+                        .{ which, f.tag, f.position.line, f.position.offset, q.terminator.string() },
+                    ) catch return
+                else
+                    std.fmt.bufPrint(
+                        &buf,
+                        "\x1b]7502;?;{s}{s}",
+                        .{ which, q.terminator.string() },
+                    ) catch return;
+                self.writePty(written);
+            },
+        }
     }
 
     fn resizeWindow(self: *Handler, size: Action.ResizeWindow) void {

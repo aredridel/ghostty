@@ -29,6 +29,7 @@ const Page = pagepkg.Page;
 const Row = pagepkg.Row;
 const Cell = pagepkg.Cell;
 const Pin = PageList.Pin;
+const markspkg = @import("marks.zig");
 
 pub const CursorStyle = @import("cursor.zig").Style;
 
@@ -60,6 +61,10 @@ saved_cursor: ?SavedCursor = null,
 /// directly to set it, use the `select` function which will assert and
 /// automatically setup tracking.
 selection: ?Selection = null,
+
+/// Indexed marks (OSC 7502) set on this screen. Only the primary screen
+/// keeps marks; the alternate screen's list is always empty.
+marks: markspkg.List = .{},
 
 /// The charset state
 charset: CharsetState = .{},
@@ -348,10 +353,40 @@ pub fn init(
     return result;
 }
 
+/// Remove every indexed mark, releasing its tag bytes and its tracked pin.
+pub fn clearMarks(self: *Screen) void {
+    for (self.marks.items.items) |m| {
+        self.pages.untrackPin(m.pin);
+        self.alloc.free(m.tag);
+    }
+    self.marks.items.deinit(self.alloc);
+    self.marks = .{};
+}
+
+/// Drop marks whose tracked pin went garbage: their line was pruned from the
+/// scrollback or reset. Called before any mark query or set so the list does
+/// not accumulate dead entries.
+pub fn pruneGarbageMarks(self: *Screen) void {
+    var i: usize = 0;
+    while (i < self.marks.items.items.len) {
+        const m = self.marks.items.items[i];
+        if (!m.pin.garbage) {
+            i += 1;
+            continue;
+        }
+        self.pages.untrackPin(m.pin);
+        self.alloc.free(m.tag);
+        _ = self.marks.items.orderedRemove(i);
+    }
+}
+
 pub fn deinit(self: *Screen) void {
     if (comptime build_options.kitty_graphics) {
         self.kitty_images.deinit(self.alloc, self);
     }
+    // Marks own their tag bytes; the tracked pins belong to the page list and
+    // are released with it.
+    self.clearMarks();
     self.cursor.deinit(self.alloc);
     self.pages.deinit();
 }
@@ -438,6 +473,9 @@ pub fn memoryUsage(self: *const Screen) MemoryUsage {
 /// - Disables protection mode
 ///
 pub fn reset(self: *Screen) void {
+    // A full reset clears every mark (the tag bytes and their tracked pins).
+    self.clearMarks();
+
     // Reset our pages
     self.pages.reset();
 
@@ -1789,6 +1827,46 @@ pub inline fn eraseActive(
 //
 // If protected is true, the protected flag will be respected and only
 // unprotected cells will be cleared. Otherwise, all cells will be cleared.
+/// Drop every mark whose pin sits on a row of `node` in page-local `[start,
+/// end)`. Marks on erased lines are lost: the line left the terminal.
+pub fn dropMarksInChunk(self: *Screen, node: *PageList.List.Node, start: usize, end: usize) void {
+    if (self.marks.items.items.len == 0) return;
+    var i: usize = 0;
+    while (i < self.marks.items.items.len) {
+        const m = self.marks.items.items[i];
+        const drop = m.pin.garbage or
+            (m.pin.node == node and m.pin.y >= start and m.pin.y < end);
+        if (!drop) {
+            i += 1;
+            continue;
+        }
+        self.pages.untrackPin(m.pin);
+        self.alloc.free(m.tag);
+        _ = self.marks.items.orderedRemove(i);
+    }
+}
+
+/// Drop every mark whose pin sits on a screen row in `[start, end)`. A mark
+/// on a deleted line is lost: the line left the terminal.
+pub fn dropMarksInScreenRows(self: *Screen, start: u32, end: u32) void {
+    if (self.marks.items.items.len == 0) return;
+    var i: usize = 0;
+    while (i < self.marks.items.items.len) {
+        const m = self.marks.items.items[i];
+        const drop = m.pin.garbage or if (self.pages.pointFromPin(.screen, m.pin.*)) |pt|
+            pt.coord().y >= start and pt.coord().y < end
+        else
+            true;
+        if (!drop) {
+            i += 1;
+            continue;
+        }
+        self.pages.untrackPin(m.pin);
+        self.alloc.free(m.tag);
+        _ = self.marks.items.orderedRemove(i);
+    }
+}
+
 pub fn clearRows(
     self: *Screen,
     tl: point.Point,
@@ -1802,6 +1880,7 @@ pub fn clearRows(
 
     var it = self.pages.pageIterator(.right_down, tl, bl);
     while (it.next()) |chunk| {
+        self.dropMarksInChunk(chunk.node, chunk.start, chunk.end);
         const page = chunk.node.page();
         for (chunk.rows()) |*row| {
             const cells_offset = row.cells;
