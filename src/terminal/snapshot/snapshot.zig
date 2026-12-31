@@ -248,6 +248,12 @@ pub const Decoder = struct {
         /// use between calls.
         generations: std.EnumMap(TerminalScreenKey, usize),
 
+        /// The cursor row each screen's SCREEN header declared, relative to its
+        /// active area's top. A negative row names a scrollback row that the
+        /// SCREEN suffix alone could not hold, so it is restored when this
+        /// screen's HISTORY pages arrive (see `nextPage`).
+        cursor_rows: std.EnumMap(TerminalScreenKey, size.RowInt),
+
         /// Keys whose HISTORY sequence was already consumed.
         routed: std.EnumSet(TerminalScreenKey),
 
@@ -349,6 +355,7 @@ pub const Decoder = struct {
 
         var routed: std.EnumSet(TerminalScreenKey) = .empty;
         var history_rows: std.EnumMap(TerminalScreenKey, u64) = .init(.{});
+        var cursor_rows: std.EnumMap(TerminalScreenKey, size.RowInt) = .init(.{});
         for (0..screen_count) |_| {
             var decoded = try screen.decode(
                 reader,
@@ -363,6 +370,7 @@ pub const Decoder = struct {
             if (routed.contains(decoded.key)) return error.DuplicateScreen;
             routed.insert(decoded.key);
             history_rows.put(decoded.key, decoded.history_rows);
+            cursor_rows.put(decoded.key, decoded.cursor_row);
 
             slot.deinit();
             slot.* = decoded.screen;
@@ -401,6 +409,7 @@ pub const Decoder = struct {
             .pending = screen_count,
             .current = null,
             .cols = result.cols,
+            .cursor_rows = cursor_rows,
             .page_options = .{ .compress = options.compress_history },
         } };
         return .{
@@ -597,11 +606,43 @@ pub const Decoder = struct {
             };
         };
 
+        // A cursor the SCREEN suffix could not hold because it sat above the
+        // active area becomes reachable once the history page above the
+        // active top is in place. Newest pages arrive first, so the row keeps
+        // its meaning as each is prepended; re-applying is idempotent.
+        if (rows > 0) {
+            if (state.cursor_rows.get(sequence.key)) |row| {
+                restoreScrollbackCursor(t, sequence.key, row);
+            }
+        }
+
         return .{
             .key = sequence.key,
             .rows = rows,
             .remaining = sequence.remaining,
         };
+    }
+
+    /// Restore a cursor that sat above the active area once the scrollback
+    /// rows that hold it have arrived. The SCREEN header declares the cursor's
+    /// row relative to the active area's top; a negative row needs history
+    /// pages that stream after READY. The row keeps its meaning as pages are
+    /// prepended (the active top and the cursor row move together), so it is
+    /// applied as soon as that row exists.
+    ///
+    /// Only a cursor still at the clamped placeholder the SCREEN restore left
+    /// it on (row 0, the active top) is moved: the terminal is live between
+    /// `next` calls, and a cursor the program has since moved stays where the
+    /// program put it.
+    fn restoreScrollbackCursor(
+        t: *Terminal,
+        key: TerminalScreenKey,
+        row: size.RowInt,
+    ) void {
+        const screen_ = t.screens.get(key) orelse return;
+        if (screen_.cursor.y != 0) return;
+        if (screen_.pages.pinAtActiveRow(row, screen_.cursor.x) == null) return;
+        screen_.cursorAbsolute(screen_.cursor.x, row);
     }
 };
 
@@ -2118,4 +2159,109 @@ test "incremental decode failure leaves applied history usable" {
     try testing.expectEqual(@as(u21, 'A'), testTopLeftCodepoint(primary));
     primary.pages.assertIntegrity();
     primary.assertIntegrity();
+}
+
+test "complete snapshot restores a cursor that sat in the scrollback" {
+    const testing = std.testing;
+
+    var t = try Terminal.init(testing.io, testing.allocator, .{
+        .cols = 4,
+        .rows = 3,
+        .max_scrollback_bytes = null,
+        .max_scrollback_lines = null,
+    });
+    defer t.deinit(testing.allocator);
+
+    // Two rows of history above a three-row active area.
+    {
+        var stream = t.vtStream();
+        defer stream.deinit();
+        stream.nextSlice("AAAA\r\nBBBB\r\nCCCC\r\nDDDD\r\nEEEE");
+    }
+
+    const primary = t.screens.get(.primary).?;
+    try testing.expectEqual(@as(usize, 5), primary.pages.scrollbar().total);
+
+    // Put the cursor on the oldest scrollback row, at column 2.
+    primary.cursorAbsolute(2, -2);
+    try testing.expectEqual(@as(size.RowInt, -2), primary.cursor.y);
+
+    var encoded: std.Io.Writer.Allocating = .init(testing.allocator);
+    defer encoded.deinit();
+    try encode(
+        testing.allocator,
+        &encoded.writer,
+        &t,
+        test_encode_options,
+    );
+
+    var source: std.Io.Reader = .fixed(encoded.written());
+    var decoded = try decode(
+        testing.allocator,
+        testing.io,
+        &source,
+        test_decode_options,
+    );
+    defer decoded.deinit(testing.allocator);
+
+    const restored = decoded.terminal.?.screens.get(.primary).?;
+    // The SCREEN suffix alone could not hold the row, but the history pages
+    // that streamed during decode restored the cursor to it.
+    try testing.expectEqual(@as(size.RowInt, -2), restored.cursor.y);
+    try testing.expectEqual(@as(size.CellCountInt, 2), restored.cursor.x);
+    try testing.expectEqual(@as(u32, 0), restored.cursorScreenRow());
+}
+
+test "incremental snapshot decode restores a scrollback cursor when its page arrives" {
+    const testing = std.testing;
+
+    var t = try Terminal.init(testing.io, testing.allocator, .{
+        .cols = 4,
+        .rows = 3,
+        .max_scrollback_bytes = null,
+        .max_scrollback_lines = null,
+    });
+    defer t.deinit(testing.allocator);
+
+    {
+        var stream = t.vtStream();
+        defer stream.deinit();
+        stream.nextSlice("AAAA\r\nBBBB\r\nCCCC\r\nDDDD\r\nEEEE");
+    }
+    const primary = t.screens.get(.primary).?;
+    primary.cursorAbsolute(1, -1);
+
+    var encoded: std.Io.Writer.Allocating = .init(testing.allocator);
+    defer encoded.deinit();
+    try encode(
+        testing.allocator,
+        &encoded.writer,
+        &t,
+        test_encode_options,
+    );
+
+    var source: std.Io.Reader = .fixed(encoded.written());
+    var decoder: Decoder = .init(&source);
+    var decoded = try decoder.ready(
+        testing.allocator,
+        testing.io,
+        test_decode_options,
+    );
+    defer decoded.deinit(testing.allocator);
+    var restored = decoded.toOwned();
+    defer restored.deinit(testing.allocator);
+
+    // At READY the cursor is either already restored (when the row shares the
+    // page that carries the active top) or parked on the active top until the
+    // history page that holds it arrives. Either way the finished decode must
+    // end on the row the header named.
+    const on_ready = restored.screens.get(.primary).?;
+    try testing.expect(on_ready.cursor.y == 0 or on_ready.cursor.y == -1);
+
+    while (try decoder.next(testing.allocator, &restored)) |_| {}
+
+    const after = restored.screens.get(.primary).?;
+    try testing.expectEqual(@as(size.RowInt, -1), after.cursor.y);
+    try testing.expectEqual(@as(size.CellCountInt, 1), after.cursor.x);
+    try testing.expectEqual(@as(u32, 1), after.cursorScreenRow());
 }

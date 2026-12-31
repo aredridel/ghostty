@@ -305,6 +305,10 @@ pub const Decoded = struct {
     key: TerminalScreenKey,
     /// Expected history extent at READY, including resident SCREEN overlap.
     history_rows: u64,
+    /// The encoded cursor row relative to the active area's top. Negative when
+    /// the cursor sits in the scrollback, where the SCREEN suffix alone cannot
+    /// reach it; callers restore such a cursor once the HISTORY pages arrive.
+    cursor_row: terminal_size.RowInt,
     screen: TerminalScreen,
 
     /// Release the decoded native screen before ownership is transferred.
@@ -526,6 +530,10 @@ pub fn decode(
     return .{
         .key = key,
         .history_rows = header.history_rows,
+        .cursor_row = @min(
+            @as(terminal_size.RowInt, header.cursor_y),
+            @as(terminal_size.RowInt, options.rows) - 1,
+        ),
         .screen = result,
     };
 }
