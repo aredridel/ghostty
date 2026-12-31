@@ -286,6 +286,12 @@ fn genTable() Table {
 
         // => csi_intermediate
         range(&result, 0x20, 0x2F, source, .csi_intermediate, .collect);
+
+        // A minus sign is a parameter sign, not an intermediate: the
+        // Ghostty-private `CSI > Pr ; Pc $ H` takes a signed Pr. This is
+        // placed after the range above so it replaces the intermediate
+        // transition for 0x2D.
+        single(&result, 0x2D, source, source, .param);
     }
 
     // csi_ignore

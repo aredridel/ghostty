@@ -1325,7 +1325,7 @@ pub const Resize = struct {
 
     pub const Cursor = struct {
         x: size.CellCountInt,
-        y: size.CellCountInt,
+        y: size.RowInt,
 
         /// When set, this pin preserves right-side blank cells up to the cursor
         /// during reflow.
@@ -1447,10 +1447,10 @@ fn resizeCols(
         remaining_rows: usize,
         wrapped_rows: usize,
     } = if (cursor) |c| cursor: {
-        const p = if (c.pin) |cursor_pin| cursor_pin.* else self.pin(.{ .active = .{
-            .x = c.x,
-            .y = c.y,
-        } }) orelse break :cursor null;
+        const p = if (c.pin) |cursor_pin|
+            cursor_pin.*
+        else
+            self.pinAtActiveRow(c.y, c.x) orelse break :cursor null;
 
         const active_pin = self.pin(.{ .active = .{} });
 
@@ -1482,7 +1482,7 @@ fn resizeCols(
         break :cursor .{
             .tracked_pin = c.pin orelse try self.trackPin(p),
             .untrack = c.pin == null,
-            .remaining_rows = self.rows -| (c.y + 1),
+            .remaining_rows = self.rows -| @as(usize, @intCast(@max(c.y + 1, 0))),
             .wrapped_rows = wrapped,
         };
     } else null;
@@ -6312,6 +6312,42 @@ pub fn pin(self: *const PageList, pt: point.Point) ?Pin {
     if (x >= p.node.cols()) return null;
     p.x = x;
     return p;
+}
+
+/// Returns the pin for row `y` in the active-area coordinate space: 0 is the
+/// first row of the active area, `rows - 1` its last, and a negative value
+/// addresses the scrollback row that many rows above the active area's top.
+/// Returns null when the row is above the oldest row on the screen.
+///
+pub fn pinAtActiveRow(self: *const PageList, y: size.RowInt, x: size.CellCountInt) ?Pin {
+    // The active area is the last `rows` rows of the screen, so its first row
+    // is screen row `total_rows - rows` and active row `y` maps to the screen
+    // row `base + y`. That is non-negative only when the row exists: a row
+    // above the oldest row on the screen has no pin.
+    const base: i64 = @as(i64, @intCast(self.total_rows)) -
+        @as(i64, @intCast(self.rows));
+    const sum = base + y;
+    if (sum < 0) return null;
+    const screen_y = std.math.cast(u32, sum) orelse return null;
+
+    return self.pin(.{ .screen = .{ .x = x, .y = screen_y } });
+}
+
+/// Convert a pin back to the active-area coordinate space `pinAtActiveRow`
+/// takes. Returns null when the pin is not on this list.
+///
+pub fn activeRowOfPin(self: *const PageList, p: Pin) ?size.RowInt {
+    const pt = self.pointFromPin(.screen, p) orelse return null;
+    const base: size.RowInt = @intCast(self.total_rows);
+    const rows: size.RowInt = @intCast(self.rows);
+    return @as(size.RowInt, @intCast(pt.screen.y)) - (base - rows);
+}
+
+/// The screen row of the active area's first row: the number of rows above
+/// it (the scrollback). Active row 0 is screen row `activeTopRow()`.
+///
+pub fn activeTopRow(self: *const PageList) u32 {
+    return @intCast(self.total_rows - self.rows);
 }
 
 /// Convert the given pin to a tracked pin. A tracked pin will always be

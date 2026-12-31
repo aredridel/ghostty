@@ -23,6 +23,7 @@ const paste_pkg = @import("paste.zig");
 const kitty_dnd = @import("kitty/dnd.zig");
 const lib = @import("lib.zig");
 const size_report = @import("size_report.zig");
+const size_pkg = @import("size.zig");
 const simd = @import("../simd/main.zig");
 const terminfo = @import("../terminfo/main.zig");
 const Terminal = @import("Terminal.zig");
@@ -657,6 +658,8 @@ pub const Handler = struct {
             .insert_lines => self.terminal.insertLines(value),
             .insert_blanks => self.terminal.insertBlanks(value),
             .delete_lines => self.terminal.deleteLines(value),
+            .insert_logical_lines => self.terminal.insertLogicalLines(value),
+            .delete_logical_lines => self.terminal.deleteLogicalLines(value),
             .scroll_up => try self.terminal.scrollUp(value),
             .scroll_down => self.terminal.scrollDown(value),
             .horizontal_tab => self.horizontalTab(value),
@@ -1720,14 +1723,17 @@ pub const Handler = struct {
     }
 
     /// The cursor position for a CPR/DECXCPR report, honoring origin mode
-    /// (relative to the scrolling region when DECOM is set).
+    /// (relative to the scrolling region when DECOM is set). A cursor in the
+    /// scrollback reports as the top row, since a report cannot name a
+    /// negative row.
     fn cursorReportPos(self: *Handler) struct { x: usize, y: usize } {
+        const y: size_pkg.RowInt = self.terminal.screens.active.cursor.y;
         return if (self.terminal.modes.get(.origin)) .{
             .x = self.terminal.screens.active.cursor.x -| self.terminal.scrolling_region.left,
-            .y = self.terminal.screens.active.cursor.y -| self.terminal.scrolling_region.top,
+            .y = @intCast(@max(y - self.terminal.scrolling_region.top, 0)),
         } else .{
             .x = self.terminal.screens.active.cursor.x,
-            .y = self.terminal.screens.active.cursor.y,
+            .y = @intCast(@max(y, 0)),
         };
     }
 
@@ -2827,7 +2833,7 @@ test "basic print" {
 
     s.nextSlice("Hello");
     try testing.expectEqual(@as(usize, 5), t.screens.active.cursor.x);
-    try testing.expectEqual(@as(usize, 0), t.screens.active.cursor.y);
+    try testing.expectEqual(@as(size_pkg.RowInt, 0), t.screens.active.cursor.y);
 
     const str = try t.plainString(testing.allocator);
     defer testing.allocator.free(str);
@@ -2877,12 +2883,12 @@ test "cursor movement" {
     // Move cursor using escape sequences
     s.nextSlice("Hello\x1B[1;1H");
     try testing.expectEqual(@as(usize, 0), t.screens.active.cursor.x);
-    try testing.expectEqual(@as(usize, 0), t.screens.active.cursor.y);
+    try testing.expectEqual(@as(size_pkg.RowInt, 0), t.screens.active.cursor.y);
 
     // Move to position 2,3
     s.nextSlice("\x1B[2;3H");
     try testing.expectEqual(@as(usize, 2), t.screens.active.cursor.x);
-    try testing.expectEqual(@as(usize, 1), t.screens.active.cursor.y);
+    try testing.expectEqual(@as(size_pkg.RowInt, 1), t.screens.active.cursor.y);
 }
 
 test "erase operations" {
@@ -2895,7 +2901,7 @@ test "erase operations" {
     // Print some text
     s.nextSlice("Hello World");
     try testing.expectEqual(@as(usize, 11), t.screens.active.cursor.x);
-    try testing.expectEqual(@as(usize, 0), t.screens.active.cursor.y);
+    try testing.expectEqual(@as(size_pkg.RowInt, 0), t.screens.active.cursor.y);
 
     // Move cursor to position 1,6 and erase from cursor to end of line
     s.nextSlice("\x1B[1;6H");
@@ -3004,7 +3010,7 @@ test "cursor save and restore" {
     // Move cursor to 10,15
     s.nextSlice("\x1B[10;15H");
     try testing.expectEqual(@as(usize, 14), t.screens.active.cursor.x);
-    try testing.expectEqual(@as(usize, 9), t.screens.active.cursor.y);
+    try testing.expectEqual(@as(size_pkg.RowInt, 9), t.screens.active.cursor.y);
 
     // Save cursor
     s.nextSlice("\x1B7");
@@ -3012,12 +3018,12 @@ test "cursor save and restore" {
     // Move cursor elsewhere
     s.nextSlice("\x1B[1;1H");
     try testing.expectEqual(@as(usize, 0), t.screens.active.cursor.x);
-    try testing.expectEqual(@as(usize, 0), t.screens.active.cursor.y);
+    try testing.expectEqual(@as(size_pkg.RowInt, 0), t.screens.active.cursor.y);
 
     // Restore cursor
     s.nextSlice("\x1B8");
     try testing.expectEqual(@as(usize, 14), t.screens.active.cursor.x);
-    try testing.expectEqual(@as(usize, 9), t.screens.active.cursor.y);
+    try testing.expectEqual(@as(size_pkg.RowInt, 9), t.screens.active.cursor.y);
 }
 
 test "attributes" {
@@ -3301,7 +3307,7 @@ test "DECALN screen alignment" {
 
     // Cursor should be at 1,1
     try testing.expectEqual(@as(usize, 0), t.screens.active.cursor.x);
-    try testing.expectEqual(@as(usize, 0), t.screens.active.cursor.y);
+    try testing.expectEqual(@as(size_pkg.RowInt, 0), t.screens.active.cursor.y);
 }
 
 test "full reset" {
@@ -3324,7 +3330,7 @@ test "full reset" {
 
     // Verify reset state
     try testing.expectEqual(@as(usize, 0), t.screens.active.cursor.x);
-    try testing.expectEqual(@as(usize, 0), t.screens.active.cursor.y);
+    try testing.expectEqual(@as(size_pkg.RowInt, 0), t.screens.active.cursor.y);
     try testing.expectEqual(@as(usize, 0), t.scrolling_region.top);
     try testing.expectEqual(@as(usize, 23), t.scrolling_region.bottom);
     try testing.expect(t.modes.get(.wraparound));
@@ -3732,7 +3738,7 @@ test "semantic prompt fresh line" {
     s.nextSlice("Hello");
     s.nextSlice("\x1b]133;L\x07");
     try testing.expectEqual(@as(usize, 0), t.screens.active.cursor.x);
-    try testing.expectEqual(@as(usize, 1), t.screens.active.cursor.y);
+    try testing.expectEqual(@as(size_pkg.RowInt, 1), t.screens.active.cursor.y);
 }
 
 test "semantic prompt fresh line new prompt" {
@@ -3748,7 +3754,7 @@ test "semantic prompt fresh line new prompt" {
 
     // Should do a fresh line (carriage return + index)
     try testing.expectEqual(@as(usize, 0), t.screens.active.cursor.x);
-    try testing.expectEqual(@as(usize, 1), t.screens.active.cursor.y);
+    try testing.expectEqual(@as(size_pkg.RowInt, 1), t.screens.active.cursor.y);
 
     // Should set cursor semantic_content to prompt
     try testing.expectEqual(.prompt, t.screens.active.cursor.semantic_content);
@@ -3790,7 +3796,7 @@ test "semantic prompt prompt_start" {
     s.nextSlice("\x1b]133;P\x07");
     try testing.expectEqual(.prompt, t.screens.active.cursor.semantic_content);
     try testing.expectEqual(@as(usize, 5), t.screens.active.cursor.x);
-    try testing.expectEqual(@as(usize, 0), t.screens.active.cursor.y);
+    try testing.expectEqual(@as(size_pkg.RowInt, 0), t.screens.active.cursor.y);
 }
 
 test "semantic prompt new_command" {
@@ -3807,7 +3813,7 @@ test "semantic prompt new_command" {
     // Should behave like fresh_line_new_prompt - cursor moves to column 0
     // on next line since we had content
     try testing.expectEqual(@as(usize, 0), t.screens.active.cursor.x);
-    try testing.expectEqual(@as(usize, 1), t.screens.active.cursor.y);
+    try testing.expectEqual(@as(size_pkg.RowInt, 1), t.screens.active.cursor.y);
     try testing.expectEqual(.prompt, t.screens.active.cursor.semantic_content);
 }
 
@@ -3821,7 +3827,7 @@ test "semantic prompt new_command at column zero" {
     // OSC 133;N when already at column 0 should stay on same line
     s.nextSlice("\x1b]133;N\x07");
     try testing.expectEqual(@as(usize, 0), t.screens.active.cursor.x);
-    try testing.expectEqual(@as(usize, 0), t.screens.active.cursor.y);
+    try testing.expectEqual(@as(size_pkg.RowInt, 0), t.screens.active.cursor.y);
     try testing.expectEqual(.prompt, t.screens.active.cursor.semantic_content);
 }
 

@@ -2019,7 +2019,9 @@ fn getTyped(
         .cols => out.* = t.cols,
         .rows => out.* = t.rows,
         .cursor_x => out.* = t.screens.active.cursor.x,
-        .cursor_y => out.* = t.screens.active.cursor.y,
+        // The C API reports the cursor row as an unsigned active-area row. A
+        // cursor in the scrollback has no such row, so it reports the top row.
+        .cursor_y => out.* = @intCast(@max(t.screens.active.cursor.y, 0)),
         .cursor_pending_wrap => out.* = t.screens.active.cursor.pending_wrap,
         .active_screen => out.* = t.screens.active_key,
         .cursor_visible => out.* = t.modes.get(.cursor_visible),

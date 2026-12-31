@@ -615,6 +615,15 @@ pub const ScreenFormatter = struct {
         y: size.CellCountInt = 0,
     };
 
+    /// The 0-based row to emit in a CUP for a cursor at `y`, relative to an
+    /// origin row. A cursor in the scrollback (negative row) has no CUP
+    /// coordinate; it is emitted at the top row, the nearest row CUP can name.
+    fn upRow(y: size.RowInt, origin_y: size.CellCountInt) usize {
+        if (y < 0) return 0;
+        const above: size.RowInt = @intCast(origin_y);
+        return @intCast(@max(y - above, 0));
+    }
+
     pub const Extra = packed struct {
         /// Emit cursor position using CUP (CSI H).
         cursor: bool,
@@ -732,7 +741,7 @@ pub const ScreenFormatter = struct {
             // If we don't have pending wrap, then we can just use CUP.
             if (!cursor.pending_wrap or cursor.x != self.screen.pages.cols - 1) {
                 try writer.print("\x1b[{d};{d}H", .{
-                    (cursor.y -| origin.y) + 1,
+                    upRow(cursor.y, origin.y) + 1,
                     (cursor.x -| origin.x) + 1,
                 });
                 break :cursor;
@@ -747,7 +756,7 @@ pub const ScreenFormatter = struct {
             // Move cursor to the edge.
             try writer.print(
                 "\x1b[{d};{d}H",
-                .{ (cursor.y -| origin.y) + 1, (start_x -| origin.x) + 1 },
+                .{ upRow(cursor.y, origin.y) + 1, (start_x -| origin.x) + 1 },
             );
 
             // A blank cell formats to nothing, which would leave the wrap

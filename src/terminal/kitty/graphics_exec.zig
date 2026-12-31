@@ -12,6 +12,7 @@ const Response = command.Response;
 const LoadingImage = image.LoadingImage;
 const Image = image.Image;
 const ImageStorage = @import("graphics_storage.zig").ImageStorage;
+const size_pkg = @import("../size.zig");
 
 const log = std.log.scoped(.kitty_gfx);
 
@@ -409,7 +410,7 @@ fn display(
                     screen.cursor.y <= region.bottom and
                     screen.cursor.x >= region.left and
                     screen.cursor.x <= region.right)
-                    @as(usize, region.bottom - screen.cursor.y)
+                    @intCast(@as(size_pkg.RowInt, region.bottom) - screen.cursor.y)
                 else
                     0;
                 const rows_to_move: usize = @min(

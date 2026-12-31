@@ -2168,12 +2168,27 @@ pub fn cursorUp(self: *Terminal, count_req: usize) void {
     // Always resets pending wrap
     self.screens.active.cursor.pending_wrap = false;
 
+    const cursor_y: size.RowInt = self.screens.active.cursor.y;
+    const want: size.RowInt = @intCast(@max(count_req, 1));
+
+    // A cursor above the active area (in the scrollback) is clamped at the
+    // oldest row on the screen: moving up there walks further back through
+    // the scrollback rather than stopping at the region top.
+    if (cursor_y < 0) {
+        const oldest: size.RowInt = -@as(size.RowInt, @intCast(
+            self.screens.active.pages.activeTopRow(),
+        ));
+        const count: size.RowInt = @min(cursor_y - oldest, want);
+        self.screens.active.cursorUp(@intCast(count));
+        return;
+    }
+
     // The maximum amount the cursor can move up depends on scrolling regions
-    const max = if (self.screens.active.cursor.y >= self.scrolling_region.top)
-        self.screens.active.cursor.y - self.scrolling_region.top
+    const max = if (cursor_y >= self.scrolling_region.top)
+        cursor_y - self.scrolling_region.top
     else
-        self.screens.active.cursor.y;
-    const count = @min(max, @max(count_req, 1));
+        cursor_y;
+    const count = @min(max, want);
 
     // We can safely intCast below because of the min/max clamping we did above.
     self.screens.active.cursorUp(@intCast(count));
@@ -2186,12 +2201,25 @@ pub fn cursorDown(self: *Terminal, count_req: usize) void {
     // Always resets pending wrap
     self.screens.active.cursor.pending_wrap = false;
 
+    const cursor_y: size.RowInt = self.screens.active.cursor.y;
+    const want: size.RowInt = @intCast(@max(count_req, 1));
+
+    // A cursor above the active area (in the scrollback) is outside the
+    // scrolling region: moving down walks toward the active area and stops at
+    // the bottom of the scrolling region.
+    if (cursor_y < 0) {
+        const max: size.RowInt = @as(size.RowInt, self.scrolling_region.bottom) - cursor_y;
+        const count: size.RowInt = @min(max, want);
+        self.screens.active.cursorDown(@intCast(count));
+        return;
+    }
+
     // The max the cursor can move to depends where the cursor currently is
-    const max = if (self.screens.active.cursor.y <= self.scrolling_region.bottom)
-        self.scrolling_region.bottom - self.screens.active.cursor.y
+    const max = if (cursor_y <= self.scrolling_region.bottom)
+        @as(size.RowInt, self.scrolling_region.bottom) - cursor_y
     else
-        self.rows - self.screens.active.cursor.y - 1;
-    const count = @min(max, @max(count_req, 1));
+        @as(size.RowInt, @intCast(self.rows)) - cursor_y - 1;
+    const count = @min(max, want);
     self.screens.active.cursorDown(@intCast(count));
 }
 
@@ -2327,7 +2355,7 @@ pub fn cursorLeft(self: *Terminal, count_req: usize) void {
 pub fn saveCursor(self: *Terminal) void {
     self.screens.active.saved_cursor = .{
         .x = self.screens.active.cursor.x,
-        .y = self.screens.active.cursor.y,
+        .y = @intCast(self.screens.active.cursor.y),
         .style = self.screens.active.cursor.style,
         .protected = self.screens.active.cursor.protected,
         .pending_wrap = self.screens.active.cursor.pending_wrap,
@@ -2911,7 +2939,10 @@ fn cursorPosForSet(self: *const Terminal) struct { row: usize, col: usize } {
     const cursor = &self.screens.active.cursor;
     const origin = self.modes.get(.origin);
     return .{
-        .row = @as(usize, cursor.y -| if (origin) self.scrolling_region.top else 0) + 1,
+        // A cursor in the scrollback has no active-area row; report the top
+        // row, the nearest row these coordinates can name.
+        .row = @intCast(@max(@as(size.RowInt, cursor.y) -
+            @as(size.RowInt, if (origin) self.scrolling_region.top else 0), 0) + 1),
         .col = @as(usize, cursor.x -| if (origin) self.scrolling_region.left else 0) + 1,
     };
 }
@@ -3351,7 +3382,10 @@ pub fn insertLines(self: *Terminal, count: usize) void {
         self.scrolling_region.right < self.cols - 1;
 
     // Remaining rows from our cursor to the bottom of the scroll region.
-    const rem = self.scrolling_region.bottom - self.screens.active.cursor.y + 1;
+    // The cursor was checked to be inside the region above, so the cast is
+    // safe.
+    const rem = self.scrolling_region.bottom -
+        @as(usize, @intCast(self.screens.active.cursor.y)) + 1;
 
     // We can only insert lines up to our remaining lines in the scroll
     // region. So we take whichever is smaller.
@@ -3526,7 +3560,8 @@ pub fn deleteLines(self: *Terminal, count: usize) void {
         self.scrolling_region.right < self.cols - 1;
 
     // Remaining rows from our cursor to the bottom of the scroll region.
-    const rem = self.scrolling_region.bottom - self.screens.active.cursor.y + 1;
+    const rem = self.scrolling_region.bottom -
+        @as(usize, @intCast(self.screens.active.cursor.y)) + 1;
 
     // We can only insert lines up to our remaining lines in the scroll
     // region. So we take whichever is smaller.
@@ -3960,43 +3995,98 @@ pub fn eraseLogicalLine(
     const screen = self.screens.active;
     const cursor = &screen.cursor;
 
-    // Soft-wrap only occurs within the scrolling region, so the logical line
-    // is bounded by it as well.
-    const top = self.scrolling_region.top;
-    const bottom = self.scrolling_region.bottom;
+    // The line is found from the screen-row index so a line in the scrollback
+    // is handled the same way as one in the active area.
+    const line = screen.pages.logicalLineAt(screen.cursorScreenRow()) catch return;
 
-    // Find the first row of the logical line: a row is a continuation of
-    // the row above when that row soft-wrapped (its .wrap flag is set). The
-    // cursor pin sits at cursor.y, so moving it up (cursor.y - row) rows
-    // puts it on absolute row \`row\`.
-    var first: size.CellCountInt = cursor.y;
-    while (first > top) {
-        const above = cursor.page_pin.up(@intCast(cursor.y - (first - 1))).?;
-        if (!above.rowAndCell().row.wrap) break;
-        first -= 1;
-    }
-
-    // Find the last row: the line continues while the row at \`last\` wraps.
-    var last: size.CellCountInt = cursor.y;
-    while (last < bottom) {
-        const at = cursor.page_pin.down(@intCast(last - cursor.y)).?;
-        if (!at.rowAndCell().row.wrap) break;
-        last += 1;
+    // A line in the active area is bounded by the scrolling region: it does
+    // not extend above the region's top or below its bottom. A line wholly in
+    // the scrollback (cursor above the active area) is cleared in place over
+    // its whole extent, since the region does not cover it.
+    var first: u32 = line.start;
+    var last: u32 = line.end - 1;
+    if (screen.cursor.y >= 0) {
+        const active_top = screen.pages.activeTopRow();
+        const region_top = active_top + @as(u32, self.scrolling_region.top);
+        const region_bottom = active_top + @as(u32, self.scrolling_region.bottom);
+        first = @max(first, region_top);
+        last = @min(last, region_bottom);
     }
 
     // Erase every physical row of the logical line. When not protecting,
     // clearRows also resets each row's soft-wrap flags, so the erased line
     // is a standalone blank line rather than a dangling wrap continuation.
     screen.clearRows(
-        .{ .active = .{ .x = 0, .y = first } },
-        .{ .active = .{ .x = 0, .y = last } },
+        .{ .screen = .{ .x = 0, .y = first } },
+        .{ .screen = .{ .x = 0, .y = last } },
         protected_req,
     );
 
     // Home the cursor to the start of the (now blank) logical line and
     // clear pending-wrap state so the next print starts fresh.
-    screen.cursorAbsolute(0, first);
+    screen.cursorAbsolute(0, screen.screenRowToActive(first));
     cursor.pending_wrap = false;
+}
+
+/// Insert `count` blank logical lines before the logical line the cursor is
+/// on, pushing that line and the rows below it down. Backs the Ghostty-private
+/// `CSI > Pn $ L`.
+///
+/// Each inserted line is one blank physical row with default metadata: it does
+/// not inherit the cursor's pen or wrap flags. Inserting before a logical
+/// line's first row leaves the row above it unwrapped, so the line structure
+/// stays intact. On a screen without scrollback (the alternate screen) this is
+/// a no-op.
+pub fn insertLogicalLines(self: *Terminal, count_req: usize) void {
+    const screen = self.screens.active;
+    if (screen.no_scrollback) return;
+
+    const count = @max(count_req, 1);
+    const line = screen.pages.logicalLineAt(screen.cursorScreenRow()) catch return;
+    const top = line.start;
+
+    var i: usize = 0;
+    while (i < count) : (i += 1) {
+        screen.pages.insertRow(.{ .screen = .{ .x = 0, .y = top } }) catch break;
+    }
+
+    screen.cursor.pending_wrap = false;
+    screen.cursorReload();
+    screen.assertIntegrity();
+}
+
+/// Delete `count` logical lines starting at the cursor's logical line,
+/// pulling the rows below up. Backs the Ghostty-private `CSI > Pn $ M`.
+///
+/// Every physical row of each deleted line is removed. The active area keeps
+/// its height through the deleteRow rule: the bottom scrollback row slides in
+/// at the top of the active area, or a blank row is added when there is no
+/// scrollback. The cursor stays on or near the deleted position (its tracked
+/// pin holds whatever row moved up into it), clamped to the screen. On a
+/// screen without scrollback this is a no-op.
+pub fn deleteLogicalLines(self: *Terminal, count_req: usize) void {
+    const screen = self.screens.active;
+    if (screen.no_scrollback) return;
+
+    const count = @max(count_req, 1);
+    var i: usize = 0;
+    while (i < count) : (i += 1) {
+        const line = screen.pages.logicalLineAt(screen.cursorScreenRow()) catch break;
+        var remaining: usize = line.end - line.start;
+        while (remaining > 0) : (remaining -= 1) {
+            screen.pages.deleteRow(.{ .screen = .{ .x = 0, .y = line.start } }) catch break;
+        }
+    }
+
+    screen.cursor.pending_wrap = false;
+    screen.cursorReload();
+
+    // A delete at the bottom of the screen can leave the cursor past the last
+    // row; clamp it to the screen bottom as the spec requires.
+    if (screen.cursor.y >= screen.pages.rows) {
+        screen.cursorAbsolute(screen.cursor.x, screen.pages.rows - 1);
+    }
+    screen.assertIntegrity();
 }
 
 /// Move the cursor to a 1-based display-cell offset within the soft-wrapped
@@ -4005,78 +4095,98 @@ pub fn eraseLogicalLine(
 /// unwrapped line, and the terminal resolves the physical row and column
 /// under its own word-wrap layout.
 pub fn setLogicalCol(self: *Terminal, col_req: usize) void {
-    const first = self.logicalLineFirst(@intCast(self.screens.active.cursor.y));
-    self.setCursorInLogicalLine(first, col_req);
+    const screen = self.screens.active;
+    const line = screen.pages.logicalLineAt(screen.cursorScreenRow()) catch return;
+    self.setCursorInLogicalLine(line, col_req);
 }
 
-/// Move the cursor into the logical line `row_req` counted from the bottom
-/// of the screen (1 = the logical line containing the bottom row of the
-/// scrolling region) at the 1-based display-cell offset `col_req` within it.
-/// Backs the Ghostty-private `CSI > Pr ; Pc $ H`.
-pub fn setLogicalPos(self: *Terminal, row_req: usize, col_req: usize) void {
-    const top = self.scrolling_region.top;
-    const bottom = self.scrolling_region.bottom;
-    const want: usize = if (row_req == 0) 1 else row_req;
+/// Move the cursor into the logical line `row_req` at the 1-based
+/// display-cell offset `col_req` within it. Backs the Ghostty-private
+/// `CSI > Pr ; Pc $ H`.
+///
+/// `row_req` counts logical lines from the top of the scrolling region: 1
+/// (or absent) is the region's topmost line, positive values go down the
+/// region, and 0 is the line just above the region with negative values
+/// continuing up into the scrollback. It clamps at the oldest line on the
+/// screen and at the bottom of the scrolling region.
+pub fn setLogicalPos(self: *Terminal, row_req: i16, col_req: usize) void {
+    const screen = self.screens.active;
+    const lines = screen.pages.logicalLines() catch return;
+    if (lines.len == 0) return;
 
-    // Start at the logical line containing the bottom row and walk upward
-    // one logical line at a time until the requested line or the top.
-    var first = self.logicalLineFirst(@intCast(bottom));
-    var line_index: usize = 1;
-    while (line_index < want and first > top) {
-        first = self.logicalLineFirst(first - 1);
-        line_index += 1;
-    }
+    // Screen rows of the scrolling region's top and bottom. The region is
+    // expressed in active-area rows; the region top is where `Pr = 1`
+    // starts counting from.
+    const active_top = screen.pages.activeTopRow();
+    const region_top: u32 = active_top + @as(u32, @intCast(self.scrolling_region.top));
+    const region_bottom: u32 = active_top + @as(u32, @intCast(self.scrolling_region.bottom));
 
-    self.setCursorInLogicalLine(first, col_req);
+    // The index of the line holding the region's top row, and of the line
+    // holding its bottom row (the clamping limit below).
+    const top_idx = lineIndexAt(lines, region_top);
+    const bottom_idx = lineIndexAt(lines, region_bottom);
+
+    // `Pr` is used as written: an absent parameter already became 1 in the
+    // stream handler, so an explicit 0 here means the line above the region.
+    const want: i64 = row_req;
+    const raw: i64 = @as(i64, @intCast(top_idx)) + (want - 1);
+    const idx: usize = @intCast(std.math.clamp(
+        raw,
+        0,
+        @as(i64, @intCast(bottom_idx)),
+    ));
+
+    self.setCursorInLogicalLine(lines[idx], col_req);
 }
 
-/// The first row of the soft-wrapped logical line containing screen row `y`.
-fn logicalLineFirst(self: *Terminal, y: size.CellCountInt) size.CellCountInt {
-    const top = self.scrolling_region.top;
-    var first: size.CellCountInt = y;
-    while (first > top) {
-        const above = self.pinAtScreenRow(first - 1) orelse break;
-        if (!above.rowAndCell().row.wrap) break;
-        first -= 1;
+/// The index of the logical line that holds screen row `y`.
+fn lineIndexAt(lines: []const PageList.LogicalLine, y: u32) usize {
+    var lo: usize = 0;
+    var hi: usize = lines.len;
+    while (lo < hi) {
+        const mid = lo + (hi - lo) / 2;
+        if (y >= lines[mid].end) {
+            lo = mid + 1;
+        } else if (y < lines[mid].start) {
+            hi = mid;
+        } else {
+            return mid;
+        }
     }
-    return first;
+    return if (lo >= lines.len) lines.len - 1 else lo;
 }
 
 /// A pin on screen row `y` at the cursor's column, or null when that row is
 /// outside the screen.
-fn pinAtScreenRow(self: *Terminal, y: size.CellCountInt) ?PageList.Pin {
-    const cursor = &self.screens.active.cursor;
-    if (y == cursor.y) return cursor.page_pin.*;
-    if (y < cursor.y) return cursor.page_pin.up(@intCast(cursor.y - y));
-    return cursor.page_pin.down(@intCast(y - cursor.y));
+fn pinAtScreenRow(self: *Terminal, y: u32) ?PageList.Pin {
+    const screen = self.screens.active;
+    return screen.pages.pin(.{ .screen = .{ .x = screen.cursor.x, .y = y } });
 }
 
 /// Position the cursor at the 1-based display-cell offset `col_req` within
-/// the logical line whose first row is `first`. The offset counts cells,
-/// not bytes, across the row breaks the terminal chose (including DEC 2049
-/// word-wrap breaks); 0 or 1 is the first cell.
+/// the logical line `line`. The offset counts cells, not bytes, across the
+/// row breaks the terminal chose (including DEC 2049 word-wrap breaks); 0 or
+/// 1 is the first cell.
 fn setCursorInLogicalLine(
     self: *Terminal,
-    first: size.CellCountInt,
+    line: PageList.LogicalLine,
     col_req: usize,
 ) void {
     const screen = self.screens.active;
     const cursor = &screen.cursor;
-    const bottom = self.scrolling_region.bottom;
+    const bottom: u32 = screen.pages.activeTopRow() +
+        @as(u32, @intCast(self.scrolling_region.bottom));
     const left: usize = self.scrolling_region.left;
     const width: usize = @min(@as(usize, self.scrolling_region.right), @as(usize, self.cols - 1)) - left + 1;
 
     // Find the logical line's last row so an offset past the final row's
-    // content stays on the line instead of running into the next one.
-    var last: size.CellCountInt = first;
-    while (last < bottom) {
-        const here = self.pinAtScreenRow(last) orelse break;
-        if (!here.rowAndCell().row.wrap) break;
-        last += 1;
-    }
+    // content stays on the line instead of running into the next one. A
+    // line in the scrollback ends where its wrap flags end; a line below the
+    // active area stops at the region's bottom row.
+    const last: u32 = @min(line.end - 1, bottom);
 
     var remaining: usize = if (col_req == 0) 0 else col_req - 1;
-    var target_y: size.CellCountInt = first;
+    var target_y: u32 = line.start;
     var col: usize = 0;
     while (true) {
         const row = self.pinAtScreenRow(target_y).?.rowAndCell().row;
@@ -4094,11 +4204,13 @@ fn setCursorInLogicalLine(
         target_y += 1;
     }
 
+    const target_active = screen.screenRowToActive(target_y);
+
     // An insertion point past the last cell of a full row is the pending
     // wrap position: the next printable character wraps to the following
     // row rather than overwriting the cell.
     if (col >= width) {
-        screen.cursorAbsolute(@intCast(left + width - 1), target_y);
+        screen.cursorAbsolute(@intCast(left + width - 1), target_active);
         cursor.pending_wrap = true;
         return;
     }
@@ -4113,7 +4225,7 @@ fn setCursorInLogicalLine(
             x_off -= 1;
         }
     }
-    screen.cursorAbsolute(@intCast(left + x_off), target_y);
+    screen.cursorAbsolute(@intCast(left + x_off), target_active);
     cursor.pending_wrap = false;
 }
 
@@ -4605,10 +4717,12 @@ pub fn eraseDisplay(
             // All lines to the right (including the cursor)
             self.eraseLine(.right, protected_req);
 
-            // All lines below
-            if (self.screens.active.cursor.y + 1 < self.rows) {
+            // All lines below. A cursor in the scrollback is outside the
+            // active area, so it clamps to the active top.
+            const cy: size.RowInt = @max(self.screens.active.cursor.y, 0);
+            if (cy + 1 < self.rows) {
                 self.screens.active.clearRows(
-                    .{ .active = .{ .y = self.screens.active.cursor.y + 1 } },
+                    .{ .active = .{ .y = @intCast(cy + 1) } },
                     null,
                     protected,
                 );
@@ -4623,10 +4737,11 @@ pub fn eraseDisplay(
             self.eraseLine(.left, protected_req);
 
             // All lines above
-            if (self.screens.active.cursor.y > 0) {
+            const cy: size.RowInt = @max(self.screens.active.cursor.y, 0);
+            if (cy > 0) {
                 self.screens.active.clearRows(
                     .{ .active = .{ .y = 0 } },
-                    .{ .active = .{ .y = self.screens.active.cursor.y - 1 } },
+                    .{ .active = .{ .y = @intCast(cy - 1) } },
                     protected,
                 );
             }
@@ -6021,7 +6136,7 @@ test "Terminal: setCursorPos saturates overflowing origin offsets" {
 
     t.setCursorPos(std.math.maxInt(usize), std.math.maxInt(usize));
     try testing.expectEqual(@as(size.CellCountInt, 8), t.screens.active.cursor.x);
-    try testing.expectEqual(@as(size.CellCountInt, 7), t.screens.active.cursor.y);
+    try testing.expectEqual(@as(size.RowInt, 7), t.screens.active.cursor.y);
 }
 
 test "Terminal: setCursorRow and setCursorCol in origin mode" {
@@ -6042,11 +6157,11 @@ test "Terminal: setCursorRow and setCursorCol in origin mode" {
     // Only the requested coordinate changes, relative to the margins.
     t.setCursorCol(1);
     try testing.expectEqual(@as(size.CellCountInt, 3), t.screens.active.cursor.x);
-    try testing.expectEqual(@as(size.CellCountInt, 3), t.screens.active.cursor.y);
+    try testing.expectEqual(@as(size.RowInt, 3), t.screens.active.cursor.y);
 
     t.setCursorRow(1);
     try testing.expectEqual(@as(size.CellCountInt, 3), t.screens.active.cursor.x);
-    try testing.expectEqual(@as(size.CellCountInt, 2), t.screens.active.cursor.y);
+    try testing.expectEqual(@as(size.RowInt, 2), t.screens.active.cursor.y);
 }
 
 test "Terminal: cursorRowRelative and cursorColRelative in origin mode" {
@@ -6066,17 +6181,17 @@ test "Terminal: cursorRowRelative and cursorColRelative in origin mode" {
 
     t.cursorColRelative(2);
     try testing.expectEqual(@as(size.CellCountInt, 6), t.screens.active.cursor.x);
-    try testing.expectEqual(@as(size.CellCountInt, 3), t.screens.active.cursor.y);
+    try testing.expectEqual(@as(size.RowInt, 3), t.screens.active.cursor.y);
 
     t.cursorRowRelative(2);
     try testing.expectEqual(@as(size.CellCountInt, 6), t.screens.active.cursor.x);
-    try testing.expectEqual(@as(size.CellCountInt, 5), t.screens.active.cursor.y);
+    try testing.expectEqual(@as(size.RowInt, 5), t.screens.active.cursor.y);
 
     // Large moves stop at the edges of the scrolling region.
     t.cursorColRelative(100);
     t.cursorRowRelative(100);
     try testing.expectEqual(@as(size.CellCountInt, 8), t.screens.active.cursor.x);
-    try testing.expectEqual(@as(size.CellCountInt, 7), t.screens.active.cursor.y);
+    try testing.expectEqual(@as(size.RowInt, 7), t.screens.active.cursor.y);
 }
 
 test "Terminal: cursorRowRelative and cursorColRelative stop at screen edge" {
@@ -6089,12 +6204,12 @@ test "Terminal: cursorRowRelative and cursorColRelative stop at screen edge" {
     t.cursorColRelative(2);
     t.cursorRowRelative(1);
     try testing.expectEqual(@as(size.CellCountInt, 5), t.screens.active.cursor.x);
-    try testing.expectEqual(@as(size.CellCountInt, 3), t.screens.active.cursor.y);
+    try testing.expectEqual(@as(size.RowInt, 3), t.screens.active.cursor.y);
 
     t.cursorColRelative(std.math.maxInt(usize));
     t.cursorRowRelative(std.math.maxInt(usize));
     try testing.expectEqual(@as(size.CellCountInt, 9), t.screens.active.cursor.x);
-    try testing.expectEqual(@as(size.CellCountInt, 9), t.screens.active.cursor.y);
+    try testing.expectEqual(@as(size.RowInt, 9), t.screens.active.cursor.y);
 }
 
 test "Terminal: input with no control characters" {
@@ -6105,7 +6220,7 @@ test "Terminal: input with no control characters" {
 
     // Basic grid writing
     for ("hello") |c| try t.print(c);
-    try testing.expectEqual(@as(usize, 0), t.screens.active.cursor.y);
+    try testing.expectEqual(@as(size.RowInt, 0), t.screens.active.cursor.y);
     try testing.expectEqual(@as(usize, 5), t.screens.active.cursor.x);
     {
         const str = try t.plainString(alloc);
@@ -6126,7 +6241,7 @@ test "Terminal: input with basic wraparound" {
 
     // Basic grid writing
     for ("helloworldabc12") |c| try t.print(c);
-    try testing.expectEqual(@as(usize, 2), t.screens.active.cursor.y);
+    try testing.expectEqual(@as(size.RowInt, 2), t.screens.active.cursor.y);
     try testing.expectEqual(@as(usize, 4), t.screens.active.cursor.x);
     try testing.expect(t.screens.active.cursor.pending_wrap);
     {
@@ -6160,7 +6275,7 @@ test "Terminal: input that forces scroll" {
 
     // Basic grid writing
     for ("abcdef") |c| try t.print(c);
-    try testing.expectEqual(@as(usize, 4), t.screens.active.cursor.y);
+    try testing.expectEqual(@as(size.RowInt, 4), t.screens.active.cursor.y);
     try testing.expectEqual(@as(usize, 0), t.screens.active.cursor.x);
     {
         const str = try t.plainString(alloc);
@@ -6221,7 +6336,7 @@ test "Terminal: zero-width character at start" {
     // just ignore it.
     try t.print(0x200D);
 
-    try testing.expectEqual(@as(usize, 0), t.screens.active.cursor.y);
+    try testing.expectEqual(@as(size.RowInt, 0), t.screens.active.cursor.y);
     try testing.expectEqual(@as(usize, 0), t.screens.active.cursor.x);
 
     // Should not be dirty since we changed nothing.
@@ -6307,7 +6422,7 @@ test "Terminal: word wrap breaks at space" {
     // Actually, the space is the boundary and stays on row 0. Row 1 starts
     // with 'w'.
     try testing.expectEqual(@as(usize, 5), t.screens.active.cursor.x);
-    try testing.expectEqual(@as(usize, 1), t.screens.active.cursor.y);
+    try testing.expectEqual(@as(size.RowInt, 1), t.screens.active.cursor.y);
 }
 
 test "Terminal: word wrap with word longer than line" {
@@ -6342,7 +6457,7 @@ test "Terminal: word wrap no-op when wraparound off" {
     for ("hello world") |ch| try t.print(@intCast(ch));
 
     // Cursor should stay on row 0, at the last column.
-    try testing.expectEqual(@as(usize, 0), t.screens.active.cursor.y);
+    try testing.expectEqual(@as(size.RowInt, 0), t.screens.active.cursor.y);
     try testing.expectEqual(@as(usize, 4), t.screens.active.cursor.x);
 
     // Row 0 should not be wrapped.
@@ -6557,7 +6672,7 @@ test "Terminal: word wrap at the margin leaves the word for a line editor" {
     try testing.expectEqual(@as(u21, 'j'), r0c12.cell.content.codepoint.data);
     // The carriage return left the cursor at column zero of the next row.
     try testing.expectEqual(@as(usize, 0), t.screens.active.cursor.x);
-    try testing.expectEqual(@as(usize, 1), t.screens.active.cursor.y);
+    try testing.expectEqual(@as(size.RowInt, 1), t.screens.active.cursor.y);
 
     // What the editor writes next lands beside the word, not on top of it.
     stream.nextSlice("kl");
@@ -6817,7 +6932,7 @@ test "Terminal: print wide char" {
     defer t.deinit(testing.allocator);
 
     try t.print(0x1F600); // Smiley face
-    try testing.expectEqual(@as(usize, 0), t.screens.active.cursor.y);
+    try testing.expectEqual(@as(size.RowInt, 0), t.screens.active.cursor.y);
     try testing.expectEqual(@as(usize, 2), t.screens.active.cursor.x);
 
     {
@@ -6841,7 +6956,7 @@ test "Terminal: print wide char at edge creates spacer head" {
 
     t.setCursorPos(1, 10);
     try t.print(0x1F600); // Smiley face
-    try testing.expectEqual(@as(usize, 1), t.screens.active.cursor.y);
+    try testing.expectEqual(@as(size.RowInt, 1), t.screens.active.cursor.y);
     try testing.expectEqual(@as(usize, 2), t.screens.active.cursor.x);
 
     {
@@ -6886,7 +7001,7 @@ test "Terminal: print wide char in single-width terminal" {
     defer t.deinit(testing.allocator);
 
     try t.print(0x1F600); // Smiley face
-    try testing.expectEqual(@as(usize, 0), t.screens.active.cursor.y);
+    try testing.expectEqual(@as(size.RowInt, 0), t.screens.active.cursor.y);
     try testing.expectEqual(@as(usize, 0), t.screens.active.cursor.x);
     try testing.expect(t.screens.active.cursor.pending_wrap);
 
@@ -6908,7 +7023,7 @@ test "Terminal: print over wide char at 0,0" {
     t.setCursorPos(0, 0);
     try t.print('A');
 
-    try testing.expectEqual(@as(usize, 0), t.screens.active.cursor.y);
+    try testing.expectEqual(@as(size.RowInt, 0), t.screens.active.cursor.y);
     try testing.expectEqual(@as(usize, 1), t.screens.active.cursor.x);
 
     {
@@ -7066,7 +7181,7 @@ test "Terminal: print multicodepoint grapheme, disabled mode 2027" {
     try t.print(0x1F467);
 
     // We should have 6 cells taken up
-    try testing.expectEqual(@as(usize, 0), t.screens.active.cursor.y);
+    try testing.expectEqual(@as(size.RowInt, 0), t.screens.active.cursor.y);
     try testing.expectEqual(@as(usize, 6), t.screens.active.cursor.x);
 
     // Assert various properties about our screen to verify
@@ -7161,7 +7276,7 @@ fn expectGraphemeWidthParity(cps: []const u21) !void {
     }
 
     for (cps) |cp| try t.print(cp);
-    try testing.expectEqual(@as(usize, 0), t.screens.active.cursor.y);
+    try testing.expectEqual(@as(size.RowInt, 0), t.screens.active.cursor.y);
     try testing.expectEqual(expected, t.screens.active.cursor.x);
 }
 
@@ -7230,7 +7345,7 @@ test "Terminal: print invalid VS16 non-grapheme" {
     try t.print(0xFE0F);
 
     // We should have 1 narrow cell.
-    try testing.expectEqual(@as(usize, 0), t.screens.active.cursor.y);
+    try testing.expectEqual(@as(size.RowInt, 0), t.screens.active.cursor.y);
     try testing.expectEqual(@as(usize, 1), t.screens.active.cursor.x);
 
     // Assert various properties about our screen to verify
@@ -7301,7 +7416,7 @@ test "Terminal: print multicodepoint grapheme, mode 2027" {
     try t.print(0x1F467);
 
     // We should have 2 cells taken up. It is one character but "wide".
-    try testing.expectEqual(@as(usize, 0), t.screens.active.cursor.y);
+    try testing.expectEqual(@as(size.RowInt, 0), t.screens.active.cursor.y);
     try testing.expectEqual(@as(usize, 2), t.screens.active.cursor.x);
 
     // Row should be dirty
@@ -7340,7 +7455,7 @@ test "Terminal: keypad sequence VS15" {
 
     // VS15 should combine with the base character into a single grapheme cluster,
     // taking 1 cell (narrow character).
-    try testing.expectEqual(@as(usize, 0), t.screens.active.cursor.y);
+    try testing.expectEqual(@as(size.RowInt, 0), t.screens.active.cursor.y);
     try testing.expectEqual(@as(usize, 1), t.screens.active.cursor.x);
 
     // Row should be dirty
@@ -7369,7 +7484,7 @@ test "Terminal: keypad sequence VS16" {
 
     // VS16 should combine with the base character into a single grapheme cluster,
     // taking 2 cells (wide character).
-    try testing.expectEqual(@as(usize, 0), t.screens.active.cursor.y);
+    try testing.expectEqual(@as(size.RowInt, 0), t.screens.active.cursor.y);
     try testing.expectEqual(@as(usize, 2), t.screens.active.cursor.x);
 
     // Row should be dirty
@@ -7398,7 +7513,7 @@ test "Terminal: Fitzpatrick skin tone next valid base" {
 
     // The skin tone should combine with the base emoji into a single grapheme cluster,
     // taking 2 cells (wide character).
-    try testing.expectEqual(@as(usize, 0), t.screens.active.cursor.y);
+    try testing.expectEqual(@as(size.RowInt, 0), t.screens.active.cursor.y);
     try testing.expectEqual(@as(usize, 2), t.screens.active.cursor.x);
 
     // Row should be dirty
@@ -7428,7 +7543,7 @@ test "Terminal: Fitzpatrick skin tone next to non-base" {
 
     // We should have 4 cells taken up. Importantly, the skin tone
     // should not join with the quotes.
-    try testing.expectEqual(@as(usize, 0), t.screens.active.cursor.y);
+    try testing.expectEqual(@as(size.RowInt, 0), t.screens.active.cursor.y);
     try testing.expectEqual(@as(usize, 4), t.screens.active.cursor.x);
 
     // Row should be dirty
@@ -7484,7 +7599,7 @@ test "Terminal: multicodepoint grapheme marks dirty on every codepoint" {
     try testing.expect(t.isDirty(.{ .screen = .{ .x = 0, .y = 0 } }));
 
     // We should have 2 cells taken up. It is one character but "wide".
-    try testing.expectEqual(@as(usize, 0), t.screens.active.cursor.y);
+    try testing.expectEqual(@as(size.RowInt, 0), t.screens.active.cursor.y);
     try testing.expectEqual(@as(usize, 2), t.screens.active.cursor.x);
 }
 
@@ -7500,7 +7615,7 @@ test "Terminal: VS15 to make narrow character" {
     t.clearDirty();
 
     // We should have 2 cells taken up. It is one character but "wide".
-    try testing.expectEqual(@as(usize, 0), t.screens.active.cursor.y);
+    try testing.expectEqual(@as(size.RowInt, 0), t.screens.active.cursor.y);
     try testing.expectEqual(@as(usize, 2), t.screens.active.cursor.x);
 
     try t.print(0xFE0E); // VS15 to make narrow
@@ -7508,7 +7623,7 @@ test "Terminal: VS15 to make narrow character" {
     t.clearDirty();
 
     // VS15 should send us back a cell since our char is no longer wide.
-    try testing.expectEqual(@as(usize, 0), t.screens.active.cursor.y);
+    try testing.expectEqual(@as(size.RowInt, 0), t.screens.active.cursor.y);
     try testing.expectEqual(@as(usize, 1), t.screens.active.cursor.x);
 
     {
@@ -7543,7 +7658,7 @@ test "Terminal: VS15 on already narrow emoji" {
     t.clearDirty();
 
     // Character takes up one cell
-    try testing.expectEqual(@as(usize, 0), t.screens.active.cursor.y);
+    try testing.expectEqual(@as(size.RowInt, 0), t.screens.active.cursor.y);
     try testing.expectEqual(@as(usize, 1), t.screens.active.cursor.x);
 
     {
@@ -7574,7 +7689,7 @@ test "Terminal: print invalid VS15 following emoji is wide" {
     try t.print(0xFE0E); // not valid with U+1F9E0 as base
 
     // We should have 2 cells taken up. It is one character but "wide".
-    try testing.expectEqual(@as(usize, 0), t.screens.active.cursor.y);
+    try testing.expectEqual(@as(size.RowInt, 0), t.screens.active.cursor.y);
     try testing.expectEqual(@as(usize, 2), t.screens.active.cursor.x);
 
     // Assert various properties about our screen to verify
@@ -7607,7 +7722,7 @@ test "Terminal: print invalid VS15 in emoji ZWJ sequence" {
     try t.print('\u{1F466}'); // 👦
 
     // We should have 2 cells taken up. It is one character but "wide".
-    try testing.expectEqual(@as(usize, 0), t.screens.active.cursor.y);
+    try testing.expectEqual(@as(size.RowInt, 0), t.screens.active.cursor.y);
     try testing.expectEqual(@as(usize, 2), t.screens.active.cursor.x);
 
     // Assert various properties about our screen to verify
@@ -7644,7 +7759,7 @@ test "Terminal: VS15 to make narrow character with pending wrap" {
 
     // We only move to the end of the line because we're in a pending wrap
     // state.
-    try testing.expectEqual(@as(usize, 0), t.screens.active.cursor.y);
+    try testing.expectEqual(@as(size.RowInt, 0), t.screens.active.cursor.y);
     try testing.expectEqual(@as(usize, 3), t.screens.active.cursor.x);
     try testing.expect(t.screens.active.cursor.pending_wrap);
 
@@ -7653,7 +7768,7 @@ test "Terminal: VS15 to make narrow character with pending wrap" {
     t.clearDirty();
 
     // VS15 should clear the pending wrap state
-    try testing.expectEqual(@as(usize, 0), t.screens.active.cursor.y);
+    try testing.expectEqual(@as(size.RowInt, 0), t.screens.active.cursor.y);
     try testing.expectEqual(@as(usize, 3), t.screens.active.cursor.x);
     try testing.expect(!t.screens.active.cursor.pending_wrap);
 
@@ -7764,7 +7879,7 @@ test "Terminal: VS16 to make wide character on next line" {
 
     try testing.expect(t.isDirty(.{ .screen = .{ .x = 2, .y = 0 } }));
     t.clearDirty();
-    try testing.expectEqual(@as(usize, 1), t.screens.active.cursor.y);
+    try testing.expectEqual(@as(size.RowInt, 1), t.screens.active.cursor.y);
     try testing.expectEqual(@as(usize, 2), t.screens.active.cursor.x);
     try testing.expect(!t.screens.active.cursor.pending_wrap);
 
@@ -7814,7 +7929,7 @@ test "Terminal: VS16 to make wide character on next line with hyperlink" {
     // Without the fix, this panicked with UnwrappedSpacerHead.
     try t.print(0xFE0F); // VS16 to make wide
 
-    try testing.expectEqual(@as(usize, 1), t.screens.active.cursor.y);
+    try testing.expectEqual(@as(size.RowInt, 1), t.screens.active.cursor.y);
     try testing.expectEqual(@as(usize, 2), t.screens.active.cursor.x);
     try testing.expect(!t.screens.active.cursor.pending_wrap);
 
@@ -7867,7 +7982,7 @@ test "Terminal: VS16 widening when the spacer tail grows the page" {
     }
 
     const x = t.screens.active.cursor.x;
-    const y = t.screens.active.cursor.y;
+    const y: u32 = @intCast(t.screens.active.cursor.y);
     try t.print('#');
 
     // Without the fix this crashed appending to a freed page.
@@ -8063,7 +8178,7 @@ test "Terminal: VS16 to make wide character with pending wrap" {
     try t.print(0xFE0F); // VS16 to make wide
 
     try testing.expectEqual(@as(usize, 2), t.screens.active.cursor.x);
-    try testing.expectEqual(@as(usize, 0), t.screens.active.cursor.y);
+    try testing.expectEqual(@as(size.RowInt, 0), t.screens.active.cursor.y);
     try testing.expect(t.screens.active.cursor.pending_wrap);
 
     {
@@ -8168,7 +8283,7 @@ test "Terminal: print invalid VS16 grapheme" {
     try t.print(0xFE0F); // invalid VS16
 
     // We should have 1 cells taken up, and narrow.
-    try testing.expectEqual(@as(usize, 0), t.screens.active.cursor.y);
+    try testing.expectEqual(@as(size.RowInt, 0), t.screens.active.cursor.y);
     try testing.expectEqual(@as(usize, 1), t.screens.active.cursor.x);
 
     // Assert various properties about our screen to verify
@@ -8201,7 +8316,7 @@ test "Terminal: print invalid VS16 with second char" {
     try t.print('y');
 
     // We should have 2 cells taken up, from two separate narrow characters.
-    try testing.expectEqual(@as(usize, 0), t.screens.active.cursor.y);
+    try testing.expectEqual(@as(size.RowInt, 0), t.screens.active.cursor.y);
     try testing.expectEqual(@as(usize, 2), t.screens.active.cursor.x);
 
     // Assert various properties about our screen to verify
@@ -8234,7 +8349,7 @@ test "Terminal: print grapheme ò (o with nonspacing mark) should be narrow" {
     try t.print(0x0300); // combining grave accent
 
     // We should have 1 cell taken up.
-    try testing.expectEqual(@as(usize, 0), t.screens.active.cursor.y);
+    try testing.expectEqual(@as(size.RowInt, 0), t.screens.active.cursor.y);
     try testing.expectEqual(@as(usize, 1), t.screens.active.cursor.x);
 
     // Assert various properties about our screen to verify
@@ -8263,7 +8378,7 @@ test "Terminal: print Devanagari grapheme should be wide" {
     try t.print(0x0937);
 
     // We should have 2 cells taken up. It is one character but "wide".
-    try testing.expectEqual(@as(usize, 0), t.screens.active.cursor.y);
+    try testing.expectEqual(@as(size.RowInt, 0), t.screens.active.cursor.y);
     try testing.expectEqual(@as(usize, 2), t.screens.active.cursor.x);
 
     // Assert various properties about our screen to verify
@@ -8303,7 +8418,7 @@ test "Terminal: print Devanagari grapheme should be wide on next line" {
     try t.print(0x0937);
 
     // We should have 2 cells taken up. It is one character but "wide".
-    try testing.expectEqual(@as(usize, 1), t.screens.active.cursor.y);
+    try testing.expectEqual(@as(size.RowInt, 1), t.screens.active.cursor.y);
     try testing.expectEqual(@as(usize, 2), t.screens.active.cursor.x);
     try testing.expect(!t.screens.active.cursor.pending_wrap);
 
@@ -8403,7 +8518,7 @@ test "Terminal: print invalid VS16 with second char (combining)" {
     try t.print(0x0303); // combining tilde
 
     // We should have 1 cells taken up, and narrow.
-    try testing.expectEqual(@as(usize, 0), t.screens.active.cursor.y);
+    try testing.expectEqual(@as(size.RowInt, 0), t.screens.active.cursor.y);
     try testing.expectEqual(@as(usize, 1), t.screens.active.cursor.x);
 
     // Assert various properties about our screen to verify
@@ -8471,7 +8586,7 @@ test "Terminal: overwrite multicodepoint grapheme clears grapheme data" {
     try t.print(0x1F467);
 
     // We should have 2 cells taken up. It is one character but "wide".
-    try testing.expectEqual(@as(usize, 0), t.screens.active.cursor.y);
+    try testing.expectEqual(@as(size.RowInt, 0), t.screens.active.cursor.y);
     try testing.expectEqual(@as(usize, 2), t.screens.active.cursor.x);
 
     // We should have one cell with graphemes
@@ -8484,7 +8599,7 @@ test "Terminal: overwrite multicodepoint grapheme clears grapheme data" {
     try t.print('X');
     try testing.expect(t.isDirty(.{ .screen = .{ .x = 0, .y = 0 } }));
 
-    try testing.expectEqual(@as(usize, 0), t.screens.active.cursor.y);
+    try testing.expectEqual(@as(size.RowInt, 0), t.screens.active.cursor.y);
     try testing.expectEqual(@as(usize, 1), t.screens.active.cursor.x);
     try testing.expectEqual(@as(usize, 0), page.graphemeCount());
 
@@ -8511,7 +8626,7 @@ test "Terminal: overwrite multicodepoint grapheme tail clears grapheme data" {
     try t.print(0x1F467);
 
     // We should have 2 cells taken up. It is one character but "wide".
-    try testing.expectEqual(@as(usize, 0), t.screens.active.cursor.y);
+    try testing.expectEqual(@as(size.RowInt, 0), t.screens.active.cursor.y);
     try testing.expectEqual(@as(usize, 2), t.screens.active.cursor.x);
 
     // We should have one cell with graphemes
@@ -8528,7 +8643,7 @@ test "Terminal: overwrite multicodepoint grapheme tail clears grapheme data" {
         try testing.expectEqualStrings(" X", str);
     }
 
-    try testing.expectEqual(@as(usize, 0), t.screens.active.cursor.y);
+    try testing.expectEqual(@as(size.RowInt, 0), t.screens.active.cursor.y);
     try testing.expectEqual(@as(usize, 2), t.screens.active.cursor.x);
     try testing.expectEqual(@as(usize, 0), page.graphemeCount());
 }
@@ -8553,7 +8668,7 @@ test "Terminal: print breaks valid grapheme cluster with Prepend + ASCII for spe
     // optimization we assume a grapheme break when c <= 255, and note that
     // this deviation only affects these very uncommon scenarios (e.g. the
     // Arabic number sign should precede Arabic-script digits).
-    try testing.expectEqual(@as(usize, 0), t.screens.active.cursor.y);
+    try testing.expectEqual(@as(size.RowInt, 0), t.screens.active.cursor.y);
     try testing.expectEqual(@as(usize, 3), t.screens.active.cursor.x);
     // This is what we'd expect if we did break correctly:
     //try testing.expectEqual(@as(usize, 2), t.screens.active.cursor.x);
@@ -8619,7 +8734,7 @@ test "Terminal: print writes to bottom if scrolled" {
 
     try testing.expect(t.isDirty(.{ .active = .{
         .x = t.screens.active.cursor.x,
-        .y = t.screens.active.cursor.y,
+        .y = @intCast(t.screens.active.cursor.y),
     } }));
 }
 
@@ -8786,7 +8901,7 @@ test "Terminal: print kitty unicode placeholder" {
     defer t.deinit(testing.allocator);
 
     try t.print(kitty.graphics.unicode.placeholder);
-    try testing.expectEqual(@as(usize, 0), t.screens.active.cursor.y);
+    try testing.expectEqual(@as(size.RowInt, 0), t.screens.active.cursor.y);
     try testing.expectEqual(@as(usize, 1), t.screens.active.cursor.x);
 
     {
@@ -8805,7 +8920,7 @@ test "Terminal: soft wrap" {
 
     // Basic grid writing
     for ("hello") |c| try t.print(c);
-    try testing.expectEqual(@as(usize, 1), t.screens.active.cursor.y);
+    try testing.expectEqual(@as(size.RowInt, 1), t.screens.active.cursor.y);
     try testing.expectEqual(@as(usize, 2), t.screens.active.cursor.x);
     {
         const str = try t.plainString(testing.allocator);
@@ -8846,7 +8961,7 @@ test "Terminal: disabled wraparound with wide char and one space" {
     try t.printString("AAAA");
     t.clearDirty();
     try t.print(0x1F6A8); // Police car light
-    try testing.expectEqual(@as(usize, 0), t.screens.active.cursor.y);
+    try testing.expectEqual(@as(size.RowInt, 0), t.screens.active.cursor.y);
     try testing.expectEqual(@as(usize, 4), t.screens.active.cursor.x);
 
     {
@@ -8878,7 +8993,7 @@ test "Terminal: disabled wraparound with wide char and no space" {
     try t.printString("AAAAA");
     t.clearDirty();
     try t.print(0x1F6A8); // Police car light
-    try testing.expectEqual(@as(usize, 0), t.screens.active.cursor.y);
+    try testing.expectEqual(@as(size.RowInt, 0), t.screens.active.cursor.y);
     try testing.expectEqual(@as(usize, 4), t.screens.active.cursor.x);
 
     {
@@ -8911,7 +9026,7 @@ test "Terminal: disabled wraparound with wide grapheme and half space" {
     try t.print(0x2764); // Heart
     t.clearDirty();
     try t.print(0xFE0F); // VS16 to make wide
-    try testing.expectEqual(@as(usize, 0), t.screens.active.cursor.y);
+    try testing.expectEqual(@as(size.RowInt, 0), t.screens.active.cursor.y);
     try testing.expectEqual(@as(usize, 4), t.screens.active.cursor.x);
 
     {
@@ -9053,7 +9168,7 @@ test "Terminal: print wide char at right margin does not create spacer head" {
     t.setLeftAndRightMargin(3, 5);
     t.setCursorPos(1, 5);
     try t.print(0x1F600); // Smiley face
-    try testing.expectEqual(@as(usize, 1), t.screens.active.cursor.y);
+    try testing.expectEqual(@as(size.RowInt, 1), t.screens.active.cursor.y);
     try testing.expectEqual(@as(usize, 4), t.screens.active.cursor.x);
 
     // Both rows dirty because the cursor moved
@@ -9254,7 +9369,7 @@ test "Terminal: print wide char at right edge with hyperlink" {
     try t.print(0x4E2D); // U+4E2D '中'
 
     // Cursor wraps to row 2, after the wide char + spacer tail
-    try testing.expectEqual(@as(usize, 1), t.screens.active.cursor.y);
+    try testing.expectEqual(@as(size.RowInt, 1), t.screens.active.cursor.y);
     try testing.expectEqual(@as(usize, 2), t.screens.active.cursor.x);
 
     // Row 0, col 9: spacer head with hyperlink
@@ -9377,7 +9492,7 @@ test "Terminal: linefeed and carriage return" {
     try testing.expect(t.isDirty(.{ .screen = .{ .x = 0, .y = 1 } }));
 
     for ("world") |c| try t.print(c);
-    try testing.expectEqual(@as(usize, 1), t.screens.active.cursor.y);
+    try testing.expectEqual(@as(size.RowInt, 1), t.screens.active.cursor.y);
     try testing.expectEqual(@as(usize, 5), t.screens.active.cursor.x);
     {
         const str = try t.plainString(testing.allocator);
@@ -9466,7 +9581,7 @@ test "Terminal: backspace" {
     for ("hello") |c| try t.print(c);
     t.backspace();
     try t.print('y');
-    try testing.expectEqual(@as(usize, 0), t.screens.active.cursor.y);
+    try testing.expectEqual(@as(size.RowInt, 0), t.screens.active.cursor.y);
     try testing.expectEqual(@as(usize, 5), t.screens.active.cursor.x);
     {
         const str = try t.plainString(testing.allocator);
@@ -9503,9 +9618,9 @@ test "Terminal: horizontal tabs starting on tabstop" {
     var t = try init(io_impl, alloc, .{ .cols = 20, .rows = 5 });
     defer t.deinit(alloc);
 
-    t.setCursorPos(t.screens.active.cursor.y, 9);
+    t.setCursorPos(@intCast(t.screens.active.cursor.y), 9);
     try t.print('X');
-    t.setCursorPos(t.screens.active.cursor.y, 9);
+    t.setCursorPos(@intCast(t.screens.active.cursor.y), 9);
     t.horizontalTab();
     try t.print('A');
 
@@ -9524,7 +9639,7 @@ test "Terminal: horizontal tabs with right margin" {
 
     t.scrolling_region.left = 2;
     t.scrolling_region.right = 5;
-    t.setCursorPos(t.screens.active.cursor.y, 1);
+    t.setCursorPos(@intCast(t.screens.active.cursor.y), 1);
     try t.print('X');
     t.horizontalTab();
     try t.print('A');
@@ -9543,7 +9658,7 @@ test "Terminal: horizontal tabs back" {
     defer t.deinit(alloc);
 
     // Edge of screen
-    t.setCursorPos(t.screens.active.cursor.y, 20);
+    t.setCursorPos(@intCast(t.screens.active.cursor.y), 20);
 
     // HT
     t.horizontalTabBack();
@@ -9566,9 +9681,9 @@ test "Terminal: horizontal tabs back starting on tabstop" {
     var t = try init(io_impl, alloc, .{ .cols = 20, .rows = 5 });
     defer t.deinit(alloc);
 
-    t.setCursorPos(t.screens.active.cursor.y, 9);
+    t.setCursorPos(@intCast(t.screens.active.cursor.y), 9);
     try t.print('X');
-    t.setCursorPos(t.screens.active.cursor.y, 9);
+    t.setCursorPos(@intCast(t.screens.active.cursor.y), 9);
     t.horizontalTabBack();
     try t.print('A');
 
@@ -9723,17 +9838,17 @@ test "Terminal: setCursorPos (original test)" {
     defer t.deinit(testing.allocator);
 
     try testing.expectEqual(@as(usize, 0), t.screens.active.cursor.x);
-    try testing.expectEqual(@as(usize, 0), t.screens.active.cursor.y);
+    try testing.expectEqual(@as(size.RowInt, 0), t.screens.active.cursor.y);
 
     // Setting it to 0 should keep it zero (1 based)
     t.setCursorPos(0, 0);
     try testing.expectEqual(@as(usize, 0), t.screens.active.cursor.x);
-    try testing.expectEqual(@as(usize, 0), t.screens.active.cursor.y);
+    try testing.expectEqual(@as(size.RowInt, 0), t.screens.active.cursor.y);
 
     // Should clamp to size
     t.setCursorPos(81, 81);
     try testing.expectEqual(@as(usize, 79), t.screens.active.cursor.x);
-    try testing.expectEqual(@as(usize, 79), t.screens.active.cursor.y);
+    try testing.expectEqual(@as(size.RowInt, 79), t.screens.active.cursor.y);
 
     // Should reset pending wrap
     t.setCursorPos(0, 80);
@@ -9748,26 +9863,26 @@ test "Terminal: setCursorPos (original test)" {
     // No change without a scroll region
     t.setCursorPos(81, 81);
     try testing.expectEqual(@as(usize, 79), t.screens.active.cursor.x);
-    try testing.expectEqual(@as(usize, 79), t.screens.active.cursor.y);
+    try testing.expectEqual(@as(size.RowInt, 79), t.screens.active.cursor.y);
 
     // Set the scroll region
     t.setTopAndBottomMargin(10, t.rows);
     t.setCursorPos(0, 0);
     try testing.expectEqual(@as(usize, 0), t.screens.active.cursor.x);
-    try testing.expectEqual(@as(usize, 9), t.screens.active.cursor.y);
+    try testing.expectEqual(@as(size.RowInt, 9), t.screens.active.cursor.y);
 
     t.setCursorPos(1, 1);
     try testing.expectEqual(@as(usize, 0), t.screens.active.cursor.x);
-    try testing.expectEqual(@as(usize, 9), t.screens.active.cursor.y);
+    try testing.expectEqual(@as(size.RowInt, 9), t.screens.active.cursor.y);
 
     t.setCursorPos(100, 0);
     try testing.expectEqual(@as(usize, 0), t.screens.active.cursor.x);
-    try testing.expectEqual(@as(usize, 79), t.screens.active.cursor.y);
+    try testing.expectEqual(@as(size.RowInt, 79), t.screens.active.cursor.y);
 
     t.setTopAndBottomMargin(10, 11);
     t.setCursorPos(2, 0);
     try testing.expectEqual(@as(usize, 0), t.screens.active.cursor.x);
-    try testing.expectEqual(@as(usize, 10), t.screens.active.cursor.y);
+    try testing.expectEqual(@as(size.RowInt, 10), t.screens.active.cursor.y);
 }
 
 test "Terminal: setTopAndBottomMargin simple" {
@@ -12121,10 +12236,10 @@ test "Terminal: index outside of scrolling region" {
     var t = try init(io_impl, alloc, .{ .cols = 2, .rows = 5 });
     defer t.deinit(alloc);
 
-    try testing.expectEqual(@as(usize, 0), t.screens.active.cursor.y);
+    try testing.expectEqual(@as(size.RowInt, 0), t.screens.active.cursor.y);
     t.setTopAndBottomMargin(2, 5);
     try t.index();
-    try testing.expectEqual(@as(usize, 1), t.screens.active.cursor.y);
+    try testing.expectEqual(@as(size.RowInt, 1), t.screens.active.cursor.y);
 }
 
 test "Terminal: index from the bottom outside of scroll region" {
@@ -12453,7 +12568,7 @@ test "Terminal: index inside left/right margin" {
     try testing.expect(t.isDirty(.{ .active = .{ .x = 0, .y = 1 } }));
     try testing.expect(t.isDirty(.{ .active = .{ .x = 0, .y = 2 } }));
 
-    try testing.expectEqual(@as(usize, 2), t.screens.active.cursor.y);
+    try testing.expectEqual(@as(size.RowInt, 2), t.screens.active.cursor.y);
     try testing.expectEqual(@as(usize, 0), t.screens.active.cursor.x);
 
     {
@@ -12577,7 +12692,7 @@ test "Terminal: index bottom of scroll region with top margin and background SGR
     }
 
     // The cursor is on the new blank row.
-    try testing.expectEqual(@as(usize, 3), t.screens.active.cursor.y);
+    try testing.expectEqual(@as(size.RowInt, 3), t.screens.active.cursor.y);
 
     // The new blank row must be filled with our background color.
     for (0..t.cols) |x| {
@@ -13089,7 +13204,7 @@ test "Terminal: cursorLeft extended reverse wrap above top scroll region" {
     t.cursorLeft(1000);
 
     try testing.expectEqual(@as(usize, 0), t.screens.active.cursor.x);
-    try testing.expectEqual(@as(usize, 0), t.screens.active.cursor.y);
+    try testing.expectEqual(@as(size.RowInt, 0), t.screens.active.cursor.y);
 }
 
 test "Terminal: cursorLeft reverse wrap on first row" {
@@ -13106,7 +13221,7 @@ test "Terminal: cursorLeft reverse wrap on first row" {
     t.cursorLeft(1000);
 
     try testing.expectEqual(@as(usize, 0), t.screens.active.cursor.x);
-    try testing.expectEqual(@as(usize, 0), t.screens.active.cursor.y);
+    try testing.expectEqual(@as(size.RowInt, 0), t.screens.active.cursor.y);
 }
 
 test "Terminal: cursorDown basic" {
@@ -13496,7 +13611,7 @@ test "Terminal: deleteLines (legacy)" {
 
     // We should be
     try testing.expectEqual(@as(usize, 0), t.screens.active.cursor.x);
-    try testing.expectEqual(@as(usize, 2), t.screens.active.cursor.y);
+    try testing.expectEqual(@as(size.RowInt, 2), t.screens.active.cursor.y);
 
     {
         const str = try t.plainString(testing.allocator);
@@ -13540,7 +13655,7 @@ test "Terminal: deleteLines with scroll region" {
 
     // We should be
     // try testing.expectEqual(@as(usize, 0), t.screens.active.cursor.x);
-    // try testing.expectEqual(@as(usize, 2), t.screens.active.cursor.y);
+    // try testing.expectEqual(@as(size.RowInt, 2), t.screens.active.cursor.y);
 
     {
         const str = try t.plainString(testing.allocator);
@@ -13584,7 +13699,7 @@ test "Terminal: deleteLines with scroll region, large count" {
 
     // We should be
     // try testing.expectEqual(@as(usize, 0), t.screens.active.cursor.x);
-    // try testing.expectEqual(@as(usize, 2), t.screens.active.cursor.y);
+    // try testing.expectEqual(@as(size.RowInt, 2), t.screens.active.cursor.y);
 
     {
         const str = try t.plainString(testing.allocator);
@@ -14144,7 +14259,7 @@ test "Terminal: DECALN" {
     try t.print('B');
     try t.decaln();
 
-    try testing.expectEqual(@as(usize, 0), t.screens.active.cursor.y);
+    try testing.expectEqual(@as(size.RowInt, 0), t.screens.active.cursor.y);
     try testing.expectEqual(@as(usize, 0), t.screens.active.cursor.x);
 
     for (0..t.rows) |y| try testing.expect(t.isDirty(.{ .active = .{
@@ -14228,7 +14343,7 @@ test "Terminal: DECALN resets graphemes with protected mode" {
 
     try t.decaln();
 
-    try testing.expectEqual(@as(usize, 0), t.screens.active.cursor.y);
+    try testing.expectEqual(@as(size.RowInt, 0), t.screens.active.cursor.y);
     try testing.expectEqual(@as(usize, 0), t.screens.active.cursor.x);
     try testing.expect(t.screens.active.cursor.protected);
     try testing.expect(t.screens.active.protected_mode == .iso);
@@ -15669,7 +15784,7 @@ test "Terminal: eraseLogicalLine clears every physical row of a wrapped line" {
     t.eraseLogicalLine(false);
 
     try testing.expectEqual(@as(size.CellCountInt, 0), t.screens.active.cursor.x);
-    try testing.expectEqual(@as(size.CellCountInt, 0), t.screens.active.cursor.y);
+    try testing.expectEqual(@as(size.RowInt, 0), t.screens.active.cursor.y);
     try testing.expect(!t.screens.active.cursor.pending_wrap);
 
     // Both physical rows are blank and carry no soft-wrap flags.
@@ -15704,7 +15819,7 @@ test "Terminal: eraseLogicalLine leaves neighbouring lines alone" {
 
     // Cursor homes to the first row of the erased logical line.
     try testing.expectEqual(@as(size.CellCountInt, 0), t.screens.active.cursor.x);
-    try testing.expectEqual(@as(size.CellCountInt, 1), t.screens.active.cursor.y);
+    try testing.expectEqual(@as(size.RowInt, 1), t.screens.active.cursor.y);
 
     // Rows 1 and 2 are blank, rows 0 and 3 are untouched.
     try testing.expectEqual(@as(u21, 'A'), t.screens.active.pages.getCell(.{ .active = .{} }).?.cell.codepoint());
@@ -15741,7 +15856,7 @@ test "Terminal: eraseLogicalLine covers word-wrapped rows" {
     t.eraseLogicalLine(false);
 
     try testing.expectEqual(@as(size.CellCountInt, 0), t.screens.active.cursor.x);
-    try testing.expectEqual(@as(size.CellCountInt, 0), t.screens.active.cursor.y);
+    try testing.expectEqual(@as(size.RowInt, 0), t.screens.active.cursor.y);
     for (0..2) |y| {
         for (0..5) |x| {
             const got = t.screens.active.pages.getCell(.{
@@ -15765,31 +15880,31 @@ test "Terminal: logical HPA resolves a word-wrapped line" {
     stream.nextSlice("\x1b[?2049h");
     stream.nextSlice("P> hello world");
     try testing.expectEqual(@as(size.CellCountInt, 5), t.screens.active.cursor.x);
-    try testing.expectEqual(@as(size.CellCountInt, 1), t.screens.active.cursor.y);
+    try testing.expectEqual(@as(size.RowInt, 1), t.screens.active.cursor.y);
 
     // 1-based display-cell offset within the logical line.
     stream.nextSlice("\x1b[>4$G");
     try testing.expectEqual(@as(size.CellCountInt, 3), t.screens.active.cursor.x);
-    try testing.expectEqual(@as(size.CellCountInt, 0), t.screens.active.cursor.y);
+    try testing.expectEqual(@as(size.RowInt, 0), t.screens.active.cursor.y);
 
     // The first cell the word-wrap moved onto the second row.
     stream.nextSlice("\x1b[>10$G");
     try testing.expectEqual(@as(size.CellCountInt, 0), t.screens.active.cursor.x);
-    try testing.expectEqual(@as(size.CellCountInt, 1), t.screens.active.cursor.y);
+    try testing.expectEqual(@as(size.RowInt, 1), t.screens.active.cursor.y);
 
     stream.nextSlice("\x1b[>14$G");
     try testing.expectEqual(@as(size.CellCountInt, 4), t.screens.active.cursor.x);
-    try testing.expectEqual(@as(size.CellCountInt, 1), t.screens.active.cursor.y);
+    try testing.expectEqual(@as(size.RowInt, 1), t.screens.active.cursor.y);
 
     // Past the end of the content stays on the line.
     stream.nextSlice("\x1b[>16$G");
     try testing.expectEqual(@as(size.CellCountInt, 6), t.screens.active.cursor.x);
-    try testing.expectEqual(@as(size.CellCountInt, 1), t.screens.active.cursor.y);
+    try testing.expectEqual(@as(size.RowInt, 1), t.screens.active.cursor.y);
     try testing.expect(!t.screens.active.cursor.pending_wrap);
 
     stream.nextSlice("\x1b[>1$G");
     try testing.expectEqual(@as(size.CellCountInt, 0), t.screens.active.cursor.x);
-    try testing.expectEqual(@as(size.CellCountInt, 0), t.screens.active.cursor.y);
+    try testing.expectEqual(@as(size.RowInt, 0), t.screens.active.cursor.y);
 }
 
 test "Terminal: logical HPA on a full row is the pending wrap position" {
@@ -15809,10 +15924,10 @@ test "Terminal: logical HPA on a full row is the pending wrap position" {
 
     stream.nextSlice("X");
     try testing.expectEqual(@as(size.CellCountInt, 1), t.screens.active.cursor.x);
-    try testing.expectEqual(@as(size.CellCountInt, 1), t.screens.active.cursor.y);
+    try testing.expectEqual(@as(size.RowInt, 1), t.screens.active.cursor.y);
 }
 
-test "Terminal: logical CUP counts logical lines from the bottom" {
+test "Terminal: logical CUP counts logical lines from the top of the region" {
     const alloc = testing.allocator;
     const io_impl = testing.io;
     var t = try init(io_impl, alloc, .{ .rows = 5, .cols = 13 });
@@ -15822,19 +15937,25 @@ test "Terminal: logical CUP counts logical lines from the bottom" {
     defer stream.deinit();
     stream.nextSlice("one\r\ntwo\r\nthree\r\nfour\r\nfive");
 
-    // Line 1 from the bottom is the bottom row's logical line.
+    // Pr counts logical lines from the top of the scrolling region: 1, 0 or
+    // absent is the topmost line, positive values go down it.
     stream.nextSlice("\x1b[>1;4$H");
     try testing.expectEqual(@as(size.CellCountInt, 3), t.screens.active.cursor.x);
-    try testing.expectEqual(@as(size.CellCountInt, 4), t.screens.active.cursor.y);
+    try testing.expectEqual(@as(size.RowInt, 0), t.screens.active.cursor.y);
 
     stream.nextSlice("\x1b[>2;1$H");
     try testing.expectEqual(@as(size.CellCountInt, 0), t.screens.active.cursor.x);
-    try testing.expectEqual(@as(size.CellCountInt, 3), t.screens.active.cursor.y);
+    try testing.expectEqual(@as(size.RowInt, 1), t.screens.active.cursor.y);
 
-    // Past the top of the screen stays on the topmost logical line.
+    // An absent parameter is 1: the topmost line.
+    stream.nextSlice("\x1b[>$H");
+    try testing.expectEqual(@as(size.CellCountInt, 0), t.screens.active.cursor.x);
+    try testing.expectEqual(@as(size.RowInt, 0), t.screens.active.cursor.y);
+
+    // Past the bottom of the screen clamps to the bottommost logical line.
     stream.nextSlice("\x1b[>9;1$H");
     try testing.expectEqual(@as(size.CellCountInt, 0), t.screens.active.cursor.x);
-    try testing.expectEqual(@as(size.CellCountInt, 0), t.screens.active.cursor.y);
+    try testing.expectEqual(@as(size.RowInt, 4), t.screens.active.cursor.y);
 }
 
 test "Terminal: logical CUP treats a word-wrapped block as one line" {
@@ -15848,20 +15969,21 @@ test "Terminal: logical CUP treats a word-wrapped block as one line" {
     stream.nextSlice("\x1b[?2049h");
     stream.nextSlice("ab\r\ncd\r\nAB CDE");
     try testing.expectEqual(@as(size.CellCountInt, 3), t.screens.active.cursor.x);
-    try testing.expectEqual(@as(size.CellCountInt, 3), t.screens.active.cursor.y);
+    try testing.expectEqual(@as(size.RowInt, 3), t.screens.active.cursor.y);
 
-    // Rows 2 and 3 are one logical line: "AB " then "CDE".
-    stream.nextSlice("\x1b[>1;1$H");
+    // Lines from the top: "ab" (row 0), "cd" (row 1), then the one logical
+    // line "AB " on row 2 and "CDE" on row 3.
+    stream.nextSlice("\x1b[>3;1$H");
     try testing.expectEqual(@as(size.CellCountInt, 0), t.screens.active.cursor.x);
-    try testing.expectEqual(@as(size.CellCountInt, 2), t.screens.active.cursor.y);
+    try testing.expectEqual(@as(size.RowInt, 2), t.screens.active.cursor.y);
 
-    stream.nextSlice("\x1b[>1;4$H");
+    stream.nextSlice("\x1b[>3;4$H");
     try testing.expectEqual(@as(size.CellCountInt, 0), t.screens.active.cursor.x);
-    try testing.expectEqual(@as(size.CellCountInt, 3), t.screens.active.cursor.y);
+    try testing.expectEqual(@as(size.RowInt, 3), t.screens.active.cursor.y);
 
-    stream.nextSlice("\x1b[>1;6$H");
+    stream.nextSlice("\x1b[>3;6$H");
     try testing.expectEqual(@as(size.CellCountInt, 2), t.screens.active.cursor.x);
-    try testing.expectEqual(@as(size.CellCountInt, 3), t.screens.active.cursor.y);
+    try testing.expectEqual(@as(size.RowInt, 3), t.screens.active.cursor.y);
 }
 
 test "Terminal: eraseLine right preserves background sgr" {
@@ -15988,10 +16110,10 @@ test "Terminal: eraseLine right protected requested" {
     defer t.deinit(alloc);
 
     for ("12345678") |c| try t.print(c);
-    t.setCursorPos(t.screens.active.cursor.y + 1, 6);
+    t.setCursorPos(@as(usize, @intCast(t.screens.active.cursor.y)) + 1, 6);
     t.setProtectedMode(.dec);
     try t.print('X');
-    t.setCursorPos(t.screens.active.cursor.y + 1, 4);
+    t.setCursorPos(@as(usize, @intCast(t.screens.active.cursor.y)) + 1, 4);
     t.clearDirty();
     t.eraseLine(.right, true);
     try testing.expect(t.isDirty(.{ .active = .{ .x = 0, .y = 0 } }));
@@ -16167,10 +16289,10 @@ test "Terminal: eraseLine left protected requested" {
     defer t.deinit(alloc);
 
     for ("123456789") |c| try t.print(c);
-    t.setCursorPos(t.screens.active.cursor.y + 1, 6);
+    t.setCursorPos(@as(usize, @intCast(t.screens.active.cursor.y)) + 1, 6);
     t.setProtectedMode(.dec);
     try t.print('X');
-    t.setCursorPos(t.screens.active.cursor.y + 1, 8);
+    t.setCursorPos(@as(usize, @intCast(t.screens.active.cursor.y)) + 1, 8);
     t.clearDirty();
     t.eraseLine(.left, true);
     try testing.expect(t.isDirty(.{ .active = .{ .x = 0, .y = 0 } }));
@@ -16333,10 +16455,10 @@ test "Terminal: eraseLine complete protected requested" {
     defer t.deinit(alloc);
 
     for ("123456789") |c| try t.print(c);
-    t.setCursorPos(t.screens.active.cursor.y + 1, 6);
+    t.setCursorPos(@as(usize, @intCast(t.screens.active.cursor.y)) + 1, 6);
     t.setProtectedMode(.dec);
     try t.print('X');
-    t.setCursorPos(t.screens.active.cursor.y + 1, 8);
+    t.setCursorPos(@as(usize, @intCast(t.screens.active.cursor.y)) + 1, 8);
     t.clearDirty();
     t.eraseLine(.complete, true);
     try testing.expect(t.isDirty(.{ .active = .{ .x = 0, .y = 0 } }));
@@ -17205,10 +17327,10 @@ test "Terminal: eraseDisplay protected complete" {
     t.carriageReturn();
     try t.linefeed();
     for ("123456789") |c| try t.print(c);
-    t.setCursorPos(t.screens.active.cursor.y + 1, 6);
+    t.setCursorPos(@as(usize, @intCast(t.screens.active.cursor.y)) + 1, 6);
     t.setProtectedMode(.dec);
     try t.print('X');
-    t.setCursorPos(t.screens.active.cursor.y + 1, 4);
+    t.setCursorPos(@as(usize, @intCast(t.screens.active.cursor.y)) + 1, 4);
 
     t.clearDirty();
     t.eraseDisplay(.complete, true);
@@ -17234,10 +17356,10 @@ test "Terminal: eraseDisplay protected below" {
     t.carriageReturn();
     try t.linefeed();
     for ("123456789") |c| try t.print(c);
-    t.setCursorPos(t.screens.active.cursor.y + 1, 6);
+    t.setCursorPos(@as(usize, @intCast(t.screens.active.cursor.y)) + 1, 6);
     t.setProtectedMode(.dec);
     try t.print('X');
-    t.setCursorPos(t.screens.active.cursor.y + 1, 4);
+    t.setCursorPos(@as(usize, @intCast(t.screens.active.cursor.y)) + 1, 4);
     t.eraseDisplay(.below, true);
 
     {
@@ -17275,10 +17397,10 @@ test "Terminal: eraseDisplay protected above" {
     t.carriageReturn();
     try t.linefeed();
     for ("123456789") |c| try t.print(c);
-    t.setCursorPos(t.screens.active.cursor.y + 1, 6);
+    t.setCursorPos(@as(usize, @intCast(t.screens.active.cursor.y)) + 1, 6);
     t.setProtectedMode(.dec);
     try t.print('X');
-    t.setCursorPos(t.screens.active.cursor.y + 1, 8);
+    t.setCursorPos(@as(usize, @intCast(t.screens.active.cursor.y)) + 1, 8);
     t.eraseDisplay(.above, true);
 
     {
@@ -17315,12 +17437,12 @@ test "Terminal: semantic prompt" {
     // Prompt
     try t.semanticPrompt(.init(.fresh_line_new_prompt));
     for ("hello") |c| try t.print(c);
-    try testing.expectEqual(@as(usize, 0), t.screens.active.cursor.y);
+    try testing.expectEqual(@as(size.RowInt, 0), t.screens.active.cursor.y);
     try testing.expectEqual(@as(usize, 5), t.screens.active.cursor.x);
     {
         const list_cell = t.screens.active.pages.getCell(.{ .active = .{
             .x = t.screens.active.cursor.x - 1,
-            .y = t.screens.active.cursor.y,
+            .y = @intCast(t.screens.active.cursor.y),
         } }).?;
         const cell = list_cell.cell;
         try testing.expectEqual(.prompt, cell.semantic_content);
@@ -17335,13 +17457,13 @@ test "Terminal: semantic prompt" {
     try t.linefeed();
 
     // Write some output
-    try testing.expectEqual(@as(usize, 1), t.screens.active.cursor.y);
+    try testing.expectEqual(@as(size.RowInt, 1), t.screens.active.cursor.y);
     try testing.expectEqual(@as(usize, 0), t.screens.active.cursor.x);
     for ("world") |c| try t.print(c);
     {
         const list_cell = t.screens.active.pages.getCell(.{ .active = .{
             .x = t.screens.active.cursor.x - 1,
-            .y = t.screens.active.cursor.y,
+            .y = @intCast(t.screens.active.cursor.y),
         } }).?;
         const cell = list_cell.cell;
         try testing.expectEqual(.output, cell.semantic_content);
@@ -17360,12 +17482,12 @@ test "Terminal: semantic prompt continuations" {
     // Prompt
     try t.semanticPrompt(.init(.fresh_line_new_prompt));
     for ("hello") |c| try t.print(c);
-    try testing.expectEqual(@as(usize, 0), t.screens.active.cursor.y);
+    try testing.expectEqual(@as(size.RowInt, 0), t.screens.active.cursor.y);
     try testing.expectEqual(@as(usize, 5), t.screens.active.cursor.x);
     {
         const list_cell = t.screens.active.pages.getCell(.{ .active = .{
             .x = t.screens.active.cursor.x - 1,
-            .y = t.screens.active.cursor.y,
+            .y = @intCast(t.screens.active.cursor.y),
         } }).?;
         const cell = list_cell.cell;
         try testing.expectEqual(.prompt, cell.semantic_content);
@@ -17383,13 +17505,13 @@ test "Terminal: semantic prompt continuations" {
     });
 
     // Write some output
-    try testing.expectEqual(@as(usize, 1), t.screens.active.cursor.y);
+    try testing.expectEqual(@as(size.RowInt, 1), t.screens.active.cursor.y);
     try testing.expectEqual(@as(usize, 0), t.screens.active.cursor.x);
     for ("world") |c| try t.print(c);
     {
         const list_cell = t.screens.active.pages.getCell(.{ .active = .{
             .x = t.screens.active.cursor.x - 1,
-            .y = t.screens.active.cursor.y,
+            .y = @intCast(t.screens.active.cursor.y),
         } }).?;
         const cell = list_cell.cell;
         try testing.expectEqual(.prompt, cell.semantic_content);
@@ -17870,7 +17992,7 @@ test "Terminal: fullReset with a non-empty pen" {
     {
         const list_cell = t.screens.active.pages.getCell(.{ .active = .{
             .x = t.screens.active.cursor.x,
-            .y = t.screens.active.cursor.y,
+            .y = @intCast(t.screens.active.cursor.y),
         } }).?;
         const cell = list_cell.cell;
         try testing.expect(cell.style_id == 0);
@@ -17901,7 +18023,7 @@ test "Terminal: fullReset with a non-empty saved cursor" {
     {
         const list_cell = t.screens.active.pages.getCell(.{ .active = .{
             .x = t.screens.active.cursor.x,
-            .y = t.screens.active.cursor.y,
+            .y = @intCast(t.screens.active.cursor.y),
         } }).?;
         const cell = list_cell.cell;
         try testing.expect(cell.style_id == 0);
@@ -17919,7 +18041,7 @@ test "Terminal: fullReset origin mode" {
     t.fullReset();
 
     // Origin mode should be reset and the cursor should be moved
-    try testing.expectEqual(@as(usize, 0), t.screens.active.cursor.y);
+    try testing.expectEqual(@as(size.RowInt, 0), t.screens.active.cursor.y);
     try testing.expectEqual(@as(usize, 0), t.screens.active.cursor.x);
     try testing.expect(!t.modes.get(.origin));
 }
@@ -18225,7 +18347,7 @@ test "Terminal: resize without scrollback pull" {
 
     try t.printString("1\n2\n3\n4\n5");
     try t.resize(alloc, .{ .cols = 5, .rows = 5 });
-    try testing.expectEqual(@as(size.CellCountInt, 2), t.screens.active.cursor.y);
+    try testing.expectEqual(@as(size.RowInt, 2), t.screens.active.cursor.y);
     {
         const str = try t.plainString(alloc);
         defer alloc.free(str);
@@ -18329,7 +18451,7 @@ test "Terminal: resize with reflow and saved cursor" {
     {
         const list_cell = t.screens.active.pages.getCell(.{ .active = .{
             .x = t.screens.active.cursor.x,
-            .y = t.screens.active.cursor.y,
+            .y = @intCast(t.screens.active.cursor.y),
         } }).?;
         const cell = list_cell.cell;
         try testing.expectEqual(@as(u32, 'B'), cell.content.codepoint.data);
@@ -18355,7 +18477,7 @@ test "Terminal: resize with reflow and saved cursor" {
     {
         const list_cell = t.screens.active.pages.getCell(.{ .active = .{
             .x = t.screens.active.cursor.x,
-            .y = t.screens.active.cursor.y,
+            .y = @intCast(t.screens.active.cursor.y),
         } }).?;
         const cell = list_cell.cell;
         try testing.expectEqual(@as(u32, 'B'), cell.content.codepoint.data);
@@ -18371,7 +18493,7 @@ test "Terminal: resize with reflow and saved cursor pending wrap" {
     {
         const list_cell = t.screens.active.pages.getCell(.{ .active = .{
             .x = t.screens.active.cursor.x,
-            .y = t.screens.active.cursor.y,
+            .y = @intCast(t.screens.active.cursor.y),
         } }).?;
         const cell = list_cell.cell;
         try testing.expectEqual(@as(u32, 'B'), cell.content.codepoint.data);
@@ -19171,3 +19293,103 @@ test "Terminal: editLine edits a line in the active area" {
     try testing.expectEqualStrings("hXXello", str);
 }
 
+
+test "Terminal: logical CUP reaches the scrollback with negative rows" {
+    const alloc = testing.allocator;
+    var t = try init(testing.io, alloc, .{
+        .rows = 3,
+        .cols = 10,
+        .max_scrollback_lines = 100,
+    });
+    defer t.deinit(alloc);
+
+    var stream = t.vtStream();
+    defer stream.deinit();
+
+    // Five lines on a three-row screen: rows 0 and 1 are scrollback, rows 2-4
+    // are the active area.
+    stream.nextSlice("one\r\ntwo\r\nthree\r\nfour\r\nfive");
+
+    // Pr = 1 is the top of the scrolling region (the active top, row 2).
+    stream.nextSlice("\x1b[>1;2$H");
+    try testing.expectEqual(@as(size.RowInt, 0), t.screens.active.cursor.y);
+    try testing.expectEqual(@as(size.CellCountInt, 1), t.screens.active.cursor.x);
+
+    // Pr = 0 is the line immediately above the region: screen row 1, active
+    // row -1.
+    stream.nextSlice("\x1b[>0;1$H");
+    try testing.expectEqual(@as(size.RowInt, -1), t.screens.active.cursor.y);
+    try testing.expectEqual(@as(u32, 1), t.screens.active.cursorScreenRow());
+
+    // Pr = -1 is the next line up: screen row 0, active row -2.
+    stream.nextSlice("\x1b[>-1;1$H");
+    try testing.expectEqual(@as(size.RowInt, -2), t.screens.active.cursor.y);
+    try testing.expectEqual(@as(u32, 0), t.screens.active.cursorScreenRow());
+
+    // Past the oldest line the row clamps to the oldest line.
+    stream.nextSlice("\x1b[>-99;1$H");
+    try testing.expectEqual(@as(size.RowInt, -2), t.screens.active.cursor.y);
+    try testing.expectEqual(@as(u32, 0), t.screens.active.cursorScreenRow());
+}
+
+test "Terminal: printing with the cursor in the scrollback writes in place" {
+    const alloc = testing.allocator;
+    var t = try init(testing.io, alloc, .{
+        .rows = 3,
+        .cols = 10,
+        .max_scrollback_lines = 100,
+    });
+    defer t.deinit(alloc);
+
+    var stream = t.vtStream();
+    defer stream.deinit();
+    stream.nextSlice("one\r\ntwo\r\nthree\r\nfour\r\nfive");
+
+    // Put the cursor on the scrollback line "two" (screen row 1), on its
+    // second cell, and print. The characters land in place, overwriting
+    // "wo"; no row is inserted into history and the line count is unchanged.
+    stream.nextSlice("\x1b[>0;2$HXY");
+    const str = try t.screens.active.dumpStringAlloc(alloc, .{ .screen = .{} });
+    defer alloc.free(str);
+    try testing.expectEqualStrings("one\ntXY\nthree\nfour\nfive", str);
+
+    // The cursor advanced along the line and is still in the scrollback.
+    try testing.expectEqual(@as(u32, 1), t.screens.active.cursorScreenRow());
+    try testing.expectEqual(@as(size.CellCountInt, 3), t.screens.active.cursor.x);
+}
+
+test "Terminal: logical line insert and delete" {
+    const alloc = testing.allocator;
+    var t = try init(testing.io, alloc, .{
+        .rows = 5,
+        .cols = 10,
+        .max_scrollback_lines = 100,
+    });
+    defer t.deinit(alloc);
+
+    var stream = t.vtStream();
+    defer stream.deinit();
+    stream.nextSlice("aa\r\nbb\r\ncc");
+
+    // Put the cursor on the line "bb" and insert one blank logical line
+    // before it. The blank line appears at the cursor's old row, and the
+    // cursor's line moves down with it.
+    stream.nextSlice("\x1b[>2;1$H\x1b[>1$L");
+    {
+        const str = try t.screens.active.dumpStringAlloc(alloc, .{ .screen = .{} });
+        defer alloc.free(str);
+        try testing.expectEqualStrings("aa\n\nbb\ncc", str);
+    }
+
+    // The cursor stays on its own line ("bb"), which moved down one row.
+    try testing.expectEqual(@as(u32, 2), t.screens.active.cursorScreenRow());
+
+    // Delete the inserted blank line: put the cursor on it and delete one
+    // logical line.
+    stream.nextSlice("\x1b[>1;1$H\x1b[>1$M");
+    {
+        const str = try t.screens.active.dumpStringAlloc(alloc, .{ .screen = .{} });
+        defer alloc.free(str);
+        try testing.expectEqualStrings("aa\nbb\ncc", str);
+    }
+}

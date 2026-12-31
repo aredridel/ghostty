@@ -21,6 +21,13 @@ pub const OffsetInt = std.math.IntFittingRange(0, max_page_size - 1);
 // IDs to remain 16-bit.
 pub const CellCountInt = u16;
 
+// A row coordinate in the active-area space. Rows are counted from the top
+// of the active area (0 is its first row), and negative values are rows
+// above it in the scrollback: -1 is the row just above the active area's
+// top. This is signed because the program-facing logical cursor sequence
+// (CSI > Pr ; Pc $ H) can move the cursor into the scrollback.
+pub const RowInt = i32;
+
 // Total number of styles and hyperlinks that are possible in a page.
 // We match CellCountInt here because each cell in a single row can have at
 // most one style, making it simple to split a page by splitting rows.

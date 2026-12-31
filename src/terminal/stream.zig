@@ -58,9 +58,11 @@ pub const Action = union(Key) {
     /// Move to a 1-based display-cell offset within the current
     /// soft-wrapped logical line (Ghostty-private CSI > Pn $ G).
     logical_cursor_col: CursorMovement,
-    /// Move to a logical line counted from the bottom of the screen and a
-    /// 1-based display-cell offset within it (Ghostty-private CSI > Pr ; Pc $ H).
-    logical_cursor_pos: CursorPos,
+    /// Move to a logical line counted from the top of the scrolling region
+    /// and a 1-based display-cell offset within it (Ghostty-private
+    /// `CSI > Pr ; Pc $ H`). The row is signed: 1 is the region's top line,
+    /// 0 the line just above it, negative values further into scrollback.
+    logical_cursor_pos: LogicalCursorPos,
     cursor_style: ansi.CursorStyle,
     erase_display_below: bool,
     erase_display_above: bool,
@@ -77,6 +79,12 @@ pub const Action = union(Key) {
     insert_lines: usize,
     insert_blanks: usize,
     delete_lines: usize,
+    /// Insert blank logical lines at the cursor's logical line (Ghostty-private
+    /// `CSI > Pn $ L`).
+    insert_logical_lines: usize,
+    /// Delete logical lines from the cursor's logical line (Ghostty-private
+    /// `CSI > Pn $ M`).
+    delete_logical_lines: usize,
     scroll_up: usize,
     scroll_down: usize,
     tab_clear_current,
@@ -190,6 +198,8 @@ pub const Action = union(Key) {
             "insert_lines",
             "insert_blanks",
             "delete_lines",
+            "insert_logical_lines",
+            "delete_logical_lines",
             "scroll_up",
             "scroll_down",
             "tab_clear_current",
@@ -364,6 +374,15 @@ pub const Action = union(Key) {
         col: u16,
     };
 
+    /// The position for the Ghostty-private `CSI > Pr ; Pc $ H`. Unlike CUP,
+    /// the row is signed: it counts logical lines from the top of the
+    /// scrolling region, and a value below the top (0, or a negative) names
+    /// a scrollback line above the region.
+    pub const LogicalCursorPos = extern struct {
+        row: i16,
+        col: u16,
+    };
+
     pub const DeviceStatus = struct {
         request: device_status.Request,
 
@@ -520,6 +539,17 @@ pub const Action = union(Key) {
 
     pub const ProgramStatus = osc.Command.ProgramStatus;
 };
+
+/// A CSI parameter that may carry a minus sign: value `v` is negative when
+/// `neg` is set. The parser keeps parameter values unsigned, so the sign is
+/// carried beside them, and only a sign written on a parameter the sequence
+/// accepts as signed is passed here.
+fn signedRow(v: u16, neg: bool) i16 {
+    if (!neg) return @intCast(v);
+    // -0 is 0, and a value past the signed range saturates rather than wraps.
+    const wide: i32 = -@as(i32, v);
+    return @intCast(std.math.clamp(wide, std.math.minInt(i16), std.math.maxInt(i16)));
+}
 
 /// Returns a type that can process a stream of tty control characters.
 /// This will call the `vt` function on type T with the following signature:
@@ -1421,6 +1451,7 @@ pub fn Stream(comptime H: type) type {
                 .intermediates = p.intermediates[0..p.intermediates_idx],
                 .params = p.params[0..p.params_idx],
                 .params_sep = p.params_sep,
+                .params_neg = p.params_neg,
                 .final = c,
             };
 
@@ -1682,13 +1713,16 @@ pub fn Stream(comptime H: type) type {
                         input.intermediates[1] == '$')
                     {
                         // Ghostty-private: move the cursor into the logical
-                        // line `row` counted from the bottom of the screen
-                        // (1 = the logical line containing the bottom row)
+                        // line `row` counted from the top of the scrolling
+                        // region (1 = its topmost line, 0 = the line just
+                        // above the region, negative further into scrollback)
                         // at the 1-based display-cell offset `col` within it.
-                        const pos: streampkg.Action.CursorPos = switch (input.params.len) {
+                        const pos: streampkg.Action.LogicalCursorPos = switch (input.params.len) {
                             0 => .{ .row = 1, .col = 1 },
-                            1 => .{ .row = input.params[0], .col = 1 },
-                            2 => .{ .row = input.params[0], .col = input.params[1] },
+                            1, 2 => .{
+                                .row = signedRow(input.params[0], input.params_neg.isSet(0)),
+                                .col = if (input.params.len == 2) input.params[1] else 1,
+                            },
                             else => {
                                 @branchHint(.unlikely);
                                 log.warn("invalid logical CUP command: {f}", .{input});
@@ -1826,6 +1860,24 @@ pub fn Stream(comptime H: type) type {
                         },
                     }),
 
+                    // Ghostty-private: insert blank logical lines at the
+                    // cursor's logical line (CSI > Pn $ L).
+                    2 => if (input.intermediates[0] == '>' and
+                        input.intermediates[1] == '$')
+                    {
+                        self.handler.vt(.insert_logical_lines, switch (input.params.len) {
+                            0 => 1,
+                            1 => input.params[0],
+                            else => {
+                                log.warn("invalid logical IL command: {f}", .{input});
+                                return;
+                            },
+                        });
+                    } else log.warn(
+                        "ignoring unimplemented CSI L with intermediates: {s}",
+                        .{input.intermediates},
+                    ),
+
                     else => log.warn(
                         "ignoring unimplemented CSI L with intermediates: {s}",
                         .{input.intermediates},
@@ -1843,6 +1895,24 @@ pub fn Stream(comptime H: type) type {
                             return;
                         },
                     }),
+
+                    // Ghostty-private: delete logical lines starting at the
+                    // cursor's logical line (CSI > Pn $ M).
+                    2 => if (input.intermediates[0] == '>' and
+                        input.intermediates[1] == '$')
+                    {
+                        self.handler.vt(.delete_logical_lines, switch (input.params.len) {
+                            0 => 1,
+                            1 => input.params[0],
+                            else => {
+                                log.warn("invalid logical DL command: {f}", .{input});
+                                return;
+                            },
+                        });
+                    } else log.warn(
+                        "ignoring unimplemented CSI M with intermediates: {s}",
+                        .{input.intermediates},
+                    ),
 
                     else => log.warn(
                         "ignoring unimplemented CSI M with intermediates: {s}",

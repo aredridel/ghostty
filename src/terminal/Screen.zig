@@ -130,9 +130,11 @@ pub const SemanticPrompt = struct {
 
 /// The cursor position and style.
 pub const Cursor = struct {
-    // The x/y position within the active area.
+    // The x/y position within the active area. The row is counted from the top
+    // of the active area; a negative row puts the cursor in the scrollback
+    // (see `size.RowInt`).
     x: size.CellCountInt = 0,
-    y: size.CellCountInt = 0,
+    y: size.RowInt = 0,
 
     /// The visual style of the cursor. This defaults to block because
     /// it has to default to something, but users of this struct are
@@ -197,7 +199,7 @@ pub const Cursor = struct {
 /// Saved cursor state.
 pub const SavedCursor = struct {
     x: size.CellCountInt,
-    y: size.CellCountInt,
+    y: size.RowInt,
     style: style.Style,
     protected: bool,
     pending_wrap: bool,
@@ -372,12 +374,21 @@ pub fn assertIntegrity(self: *const Screen) void {
         // match then it indicates that the tracked pin moved and we didn't
         // account for it by either calling cursorReload or manually
         // adjusting.
-        const pt: point.Point = self.pages.pointFromPin(
-            .active,
-            self.cursor.page_pin.*,
-        ) orelse unreachable;
-        assert(self.cursor.x == pt.active.x);
-        assert(self.cursor.y == pt.active.y);
+        //
+        // The row is compared through the active-area row space, not the
+        // active-only point: a negative cursor row is legal and names a row
+        // above the active area, which `pointFromPin(.active, ...)` does not
+        // see.
+        assert((self.pages.activeRowOfPin(self.cursor.page_pin.*) orelse
+            unreachable) == self.cursor.y);
+        if (self.cursor.y >= 0) {
+            const pt: point.Point = self.pages.pointFromPin(
+                .active,
+                self.cursor.page_pin.*,
+            ) orelse unreachable;
+            assert(self.cursor.x == pt.active.x);
+            assert(self.cursor.y == pt.active.y);
+        }
 
         // The cursor style and hyperlink if non-zero must reference
         // real data in the page the pin is in.
@@ -805,9 +816,7 @@ pub inline fn cursorCellLeft(self: *Screen, n: size.CellCountInt) *pagepkg.Cell 
 }
 
 pub fn cursorCellEndOfPrev(self: *Screen) *pagepkg.Cell {
-    assert(self.cursor.y > 0);
-
-    var page_pin = self.cursor.page_pin.up(1).?;
+    var page_pin = self.cursor.page_pin.up(1) orelse unreachable;
     page_pin.x = page_pin.node.cols() - 1;
     const page_rac = page_pin.rowAndCell();
     return page_rac.cell;
@@ -838,30 +847,31 @@ pub fn cursorLeft(self: *Screen, n: size.CellCountInt) void {
 
 /// Move the cursor up.
 ///
-/// Precondition: The cursor is not at the top of the screen.
+/// Precondition: The cursor is not at the oldest row on the screen.
 pub fn cursorUp(self: *Screen, n: size.CellCountInt) void {
-    assert(self.cursor.y >= n);
     defer self.assertIntegrity();
 
+    // The preconditions are checked on the pin rather than on `y`: a cursor
+    // above the active area has a negative row, where `y >= n` says nothing.
+    const pin = self.cursor.page_pin.up(n) orelse unreachable;
     self.cursor.y -= n; // Must be set before cursorChangePin
-    self.cursorChangePin(self.cursor.page_pin.up(n).?);
+    self.cursorChangePin(pin);
     const page_rac = self.cursor.page_pin.rowAndCell();
     self.cursor.page_row = page_rac.row;
     self.cursor.page_cell = page_rac.cell;
 }
 
 pub fn cursorRowUp(self: *Screen, n: size.CellCountInt) *pagepkg.Row {
-    assert(self.cursor.y >= n);
     defer self.assertIntegrity();
 
-    const page_pin = self.cursor.page_pin.up(n).?;
+    const page_pin = self.cursor.page_pin.up(n) orelse unreachable;
     const page_rac = page_pin.rowAndCell();
     return page_rac.row;
 }
 
 /// Move the cursor down.
 ///
-/// Precondition: The cursor is not at the bottom of the screen.
+/// Precondition: The cursor is in the active area and n rows below it are too.
 pub fn cursorDown(self: *Screen, n: size.CellCountInt) void {
     assert(self.cursor.y + n < self.pages.rows);
     defer self.assertIntegrity();
@@ -888,17 +898,18 @@ pub fn cursorHorizontalAbsolute(self: *Screen, x: size.CellCountInt) void {
 }
 
 /// Move the cursor to some absolute position.
-pub fn cursorAbsolute(self: *Screen, x: size.CellCountInt, y: size.CellCountInt) void {
+///
+/// The row is in the `size.RowInt` space: 0 is the top row of the active
+/// area and negative rows are in the scrollback above it.
+pub fn cursorAbsolute(self: *Screen, x: size.CellCountInt, y: size.RowInt) void {
     assert(x < self.pages.cols);
     assert(y < self.pages.rows);
     defer self.assertIntegrity();
 
-    var page_pin = if (y < self.cursor.y)
-        self.cursor.page_pin.up(self.cursor.y - y).?
-    else if (y > self.cursor.y)
-        self.cursor.page_pin.down(y - self.cursor.y).?
-    else
-        self.cursor.page_pin.*;
+    // The pin is looked up from the row rather than stepped from the current
+    // pin: the current pin may be in the scrollback (negative row), and the
+    // distance to an active-area row then crosses the active top.
+    var page_pin = self.pages.pinAtActiveRow(y, x) orelse unreachable;
     page_pin.x = x;
     self.cursor.x = x; // Must be set before cursorChangePin
     self.cursor.y = y;
@@ -908,18 +919,40 @@ pub fn cursorAbsolute(self: *Screen, x: size.CellCountInt, y: size.CellCountInt)
     self.cursor.page_cell = page_rac.cell;
 }
 
+/// The cursor's screen row: 0 is the oldest row on the screen, and the
+/// active area's first row is `pages.activeTopRow()`. Unlike `cursor.y`
+/// (which is relative to the active area and may be negative), this is an
+/// absolute row in the screen-row coordinate space and so never underflows.
+///
+pub fn cursorScreenRow(self: *const Screen) u32 {
+    const top = self.pages.activeTopRow();
+    const base: i64 = @intCast(top);
+    const sum: i64 = base + @as(i64, self.cursor.y);
+    assert(sum >= 0);
+    return @intCast(sum);
+}
+
+/// The active-area row for a screen row: the inverse of `cursorScreenRow`.
+///
+/// A screen row above the active area gives a negative value, which is the
+/// coordinate `cursorAbsolute` and `pinAtActiveRow` take.
+///
+pub fn screenRowToActive(self: *const Screen, y: u32) size.RowInt {
+    return @as(size.RowInt, @intCast(y)) -
+        @as(size.RowInt, @intCast(self.pages.activeTopRow()));
+}
+
 /// Reloads the cursor pointer information into the screen. This is expensive
 /// so it should only be done in cases where the pointers are invalidated
 /// in such a way that its difficult to recover otherwise.
 pub fn cursorReload(self: *Screen) void {
     defer self.assertIntegrity();
 
-    // Our tracked pin is ALWAYS accurate, so we derive the active
-    // point from the pin. If this returns null it means our pin
-    // points outside the active area. In that case, we update the
-    // pin to be the top-left.
-    const pt: point.Point = self.pages.pointFromPin(
-        .active,
+    // Our tracked pin is ALWAYS accurate, so we derive the row and column
+    // from the pin. A negative row is a scrollback row above the active
+    // area, which is legal. If the pin is not on the screen at all (it was
+    // mangled by a page replacement), we move it to the active top-left.
+    const row: size.RowInt = self.pages.activeRowOfPin(
         self.cursor.page_pin.*,
     ) orelse reset: {
         // Our cached row/cell pointers may be invalid (that is often
@@ -942,15 +975,14 @@ pub fn cursorReload(self: *Screen) void {
         self.cursorChangePin(pin);
 
         // cursorChangePin can trigger a page capacity adjustment which
-        // moves the pin again, so we re-read it to derive our point.
-        break :reset self.pages.pointFromPin(
-            .active,
+        // moves the pin again, so we re-read it to derive our row.
+        break :reset self.pages.activeRowOfPin(
             self.cursor.page_pin.*,
-        ).?;
+        ) orelse 0;
     };
 
-    self.cursor.x = @intCast(pt.active.x);
-    self.cursor.y = @intCast(pt.active.y);
+    self.cursor.x = self.cursor.page_pin.x;
+    self.cursor.y = row;
     const page_rac = self.cursor.page_pin.rowAndCell();
     self.cursor.page_row = page_rac.row;
     self.cursor.page_cell = page_rac.cell;
@@ -1433,7 +1465,7 @@ fn cursorScrollRegionUpSlow(self: *Screen, limit: usize) !void {
     const old_pin = self.cursor.page_pin.*;
 
     try self.pages.eraseRowBounded(
-        .{ .active = .{ .y = @intCast(self.cursor.y - limit) } },
+        .{ .active = .{ .y = @intCast(self.cursor.y - @as(size.RowInt, @intCast(limit))) } },
         limit,
     );
 
@@ -1470,7 +1502,9 @@ inline fn cursorDownOrScroll(self: *Screen) !void {
 }
 
 /// Copy another cursor. The cursor can be on any screen but the x/y
-/// must be within our screen bounds.
+/// must be within our screen bounds. A row above our active area (negative
+/// row on the source screen) is copied to our active top, since only a
+/// screen with scrollback can hold such a cursor.
 pub fn cursorCopy(self: *Screen, other: Cursor, opts: struct {
     /// Copy the hyperlink from the other cursor. If not set, this will
     /// clear our current hyperlink.
@@ -1505,8 +1539,10 @@ pub fn cursorCopy(self: *Screen, other: Cursor, opts: struct {
     // one, and also to load the style from the other cursor, if it had one.
     try self.manualStyleUpdate();
 
-    // Move to the correct location to match the other cursor.
-    self.cursorAbsolute(other.x, other.y);
+    // Move to the correct location to match the other cursor. A cursor in
+    // the other screen's scrollback has no row here (the alternate screen
+    // keeps none), so it lands on our active top.
+    self.cursorAbsolute(other.x, @max(other.y, 0));
 
     // If the other cursor had a hyperlink, add it to ours.
     if (opts.hyperlink and other.hyperlink_id != 0) {
@@ -1705,6 +1741,12 @@ pub inline fn scrollClear(self: *Screen) !void {
     defer self.assertIntegrity();
 
     try self.pages.scrollClear();
+
+    // Move the cursor to the new active top-left explicitly. A cursor above
+    // the active area is legal now (it can sit in the scrollback), so
+    // cursorReload alone would leave the pin on the row it scrolled out of
+    // instead of resetting it to the top as this operation promises.
+    self.cursorAbsolute(0, 0);
     self.cursorReload();
 
     if (comptime build_options.kitty_graphics) {
@@ -2108,10 +2150,8 @@ pub inline fn resize(
     // tracking the pin can fail.
     const saved_cursor_pin: ?*Pin = saved_cursor: {
         const sc = self.saved_cursor orelse break :saved_cursor null;
-        const pin = self.pages.pin(.{ .active = .{
-            .x = sc.x,
-            .y = sc.y,
-        } }) orelse break :saved_cursor null;
+        const pin = self.pages.pinAtActiveRow(sc.y, sc.x) orelse
+            break :saved_cursor null;
         try tw.check(.saved_cursor_pin);
         break :saved_cursor try self.pages.trackPin(pin);
     };
@@ -2181,7 +2221,7 @@ pub inline fn resize(
         .word_wrap = opts.word_wrap,
         .cursor = .{
             .x = self.cursor.x,
-            .y = self.cursor.y,
+            .y = @intCast(self.cursor.y),
             .pin = self.cursor.page_pin,
         },
         .pull_scrollback = opts.pull_scrollback,
@@ -5475,7 +5515,7 @@ test "Screen: cursorScrollRegionUp simple" {
 
     // The cursor stays in place, on the new blank row.
     try testing.expectEqual(@as(size.CellCountInt, 1), s.cursor.x);
-    try testing.expectEqual(@as(size.CellCountInt, 2), s.cursor.y);
+    try testing.expectEqual(@as(size.RowInt, 2), s.cursor.y);
 
     // Rows in the region scrolled, rows below are unchanged, and
     // nothing was moved into scrollback.
@@ -5589,7 +5629,7 @@ test "Screen: cursorScrollRegionUp region spans pages" {
 
     // The cursor stays in place, on the new blank row.
     try testing.expectEqual(@as(size.CellCountInt, 0), s.cursor.x);
-    try testing.expectEqual(@as(size.CellCountInt, 3), s.cursor.y);
+    try testing.expectEqual(@as(size.RowInt, 3), s.cursor.y);
 
     {
         const contents = try s.dumpStringAlloc(alloc, .{ .viewport = .{} });
@@ -6493,7 +6533,7 @@ test "Screen: clone" {
         try testing.expectEqualStrings("1ABCD\n2EFGH", contents);
     }
     try testing.expectEqual(@as(usize, 5), s.cursor.x);
-    try testing.expectEqual(@as(usize, 1), s.cursor.y);
+    try testing.expectEqual(@as(size.RowInt, 1), s.cursor.y);
 
     // Clone
     var s2 = try s.clone(io, alloc, .{ .active = .{} }, null);
@@ -6504,7 +6544,7 @@ test "Screen: clone" {
         try testing.expectEqualStrings("1ABCD\n2EFGH", contents);
     }
     try testing.expectEqual(@as(usize, 5), s2.cursor.x);
-    try testing.expectEqual(@as(usize, 1), s2.cursor.y);
+    try testing.expectEqual(@as(size.RowInt, 1), s2.cursor.y);
 
     // Write to s1, should not be in s2
     try s.testWriteString("\n34567");
@@ -6519,7 +6559,7 @@ test "Screen: clone" {
         try testing.expectEqualStrings("1ABCD\n2EFGH", contents);
     }
     try testing.expectEqual(@as(usize, 5), s2.cursor.x);
-    try testing.expectEqual(@as(usize, 1), s2.cursor.y);
+    try testing.expectEqual(@as(size.RowInt, 1), s2.cursor.y);
 }
 
 test "Screen: clone partial" {
@@ -6536,7 +6576,7 @@ test "Screen: clone partial" {
         try testing.expectEqualStrings("1ABCD\n2EFGH", contents);
     }
     try testing.expectEqual(@as(usize, 5), s.cursor.x);
-    try testing.expectEqual(@as(usize, 1), s.cursor.y);
+    try testing.expectEqual(@as(size.RowInt, 1), s.cursor.y);
 
     // Clone
     var s2 = try s.clone(io, alloc, .{ .active = .{ .y = 1 } }, null);
@@ -6549,7 +6589,7 @@ test "Screen: clone partial" {
 
     // Cursor is shifted since we cloned partial
     try testing.expectEqual(@as(usize, 5), s2.cursor.x);
-    try testing.expectEqual(@as(usize, 0), s2.cursor.y);
+    try testing.expectEqual(@as(size.RowInt, 0), s2.cursor.y);
 }
 
 test "Screen: clone partial cursor out of bounds" {
@@ -6566,7 +6606,7 @@ test "Screen: clone partial cursor out of bounds" {
         try testing.expectEqualStrings("1ABCD\n2EFGH", contents);
     }
     try testing.expectEqual(@as(usize, 5), s.cursor.x);
-    try testing.expectEqual(@as(usize, 1), s.cursor.y);
+    try testing.expectEqual(@as(size.RowInt, 1), s.cursor.y);
 
     // Clone
     var s2 = try s.clone(
@@ -6584,7 +6624,7 @@ test "Screen: clone partial cursor out of bounds" {
 
     // Cursor is shifted since we cloned partial
     try testing.expectEqual(@as(usize, 0), s2.cursor.x);
-    try testing.expectEqual(@as(usize, 0), s2.cursor.y);
+    try testing.expectEqual(@as(size.RowInt, 0), s2.cursor.y);
 }
 
 test "Screen: clone contains full selection" {
@@ -7108,7 +7148,7 @@ test "Screen: clear above cursor" {
     try s.testWriteString("4ABCD\n5EFGH\n6IJKL");
     s.clearRows(
         .{ .active = .{ .y = 0 } },
-        .{ .active = .{ .y = s.cursor.y - 1 } },
+        .{ .active = .{ .y = @intCast(s.cursor.y - 1) } },
         false,
     );
     {
@@ -7123,7 +7163,7 @@ test "Screen: clear above cursor" {
     }
 
     try testing.expectEqual(@as(usize, 5), s.cursor.x);
-    try testing.expectEqual(@as(usize, 2), s.cursor.y);
+    try testing.expectEqual(@as(size.RowInt, 2), s.cursor.y);
 }
 
 test "Screen: clear above cursor with history" {
@@ -7137,7 +7177,7 @@ test "Screen: clear above cursor with history" {
     try s.testWriteString("4ABCD\n5EFGH\n6IJKL");
     s.clearRows(
         .{ .active = .{ .y = 0 } },
-        .{ .active = .{ .y = s.cursor.y - 1 } },
+        .{ .active = .{ .y = @intCast(s.cursor.y - 1) } },
         false,
     );
     {
@@ -7152,7 +7192,7 @@ test "Screen: clear above cursor with history" {
     }
 
     try testing.expectEqual(@as(usize, 5), s.cursor.x);
-    try testing.expectEqual(@as(usize, 2), s.cursor.y);
+    try testing.expectEqual(@as(size.RowInt, 2), s.cursor.y);
 }
 
 test "Screen: resize (no reflow) more rows" {
@@ -7336,14 +7376,14 @@ test "Screen: resize (no reflow) more rows no scrollback pull" {
     try s.testWriteString(str);
 
     // Cursor is at the bottom so this would normally pull scrollback.
-    try testing.expectEqual(@as(size.CellCountInt, 2), s.cursor.y);
+    try testing.expectEqual(@as(size.RowInt, 2), s.cursor.y);
     try s.resize(.{
         .cols = 7,
         .rows = 10,
         .reflow = false,
         .pull_scrollback = false,
     });
-    try testing.expectEqual(@as(size.CellCountInt, 2), s.cursor.y);
+    try testing.expectEqual(@as(size.RowInt, 2), s.cursor.y);
 
     {
         const contents = try s.dumpStringAlloc(alloc, .{ .active = .{} });
@@ -7376,7 +7416,7 @@ test "Screen: resize more cols no scrollback pull" {
     // the bottom instead.
     try s.resize(.{ .cols = 10, .rows = 3, .pull_scrollback = false });
     try testing.expectEqual(@as(size.CellCountInt, 2), s.cursor.x);
-    try testing.expectEqual(@as(size.CellCountInt, 1), s.cursor.y);
+    try testing.expectEqual(@as(size.RowInt, 1), s.cursor.y);
 
     {
         const contents = try s.dumpStringAlloc(alloc, .{ .active = .{} });
@@ -7407,7 +7447,7 @@ test "Screen: resize more cols no scrollback pull wrap straddles scrollback" {
     // The line isn't fully in scrollback so it is allowed to unwrap
     // back into view, but nothing above it is.
     try s.resize(.{ .cols = 10, .rows = 3, .pull_scrollback = false });
-    try testing.expectEqual(@as(size.CellCountInt, 2), s.cursor.y);
+    try testing.expectEqual(@as(size.RowInt, 2), s.cursor.y);
 
     {
         const contents = try s.dumpStringAlloc(alloc, .{ .active = .{} });
@@ -7426,7 +7466,7 @@ test "Screen: resize more cols and rows no scrollback pull" {
     try s.testWriteString("1AAAA\n2BBBB\n3CCCCDD\n4E");
 
     try s.resize(.{ .cols = 10, .rows = 5, .pull_scrollback = false });
-    try testing.expectEqual(@as(size.CellCountInt, 1), s.cursor.y);
+    try testing.expectEqual(@as(size.RowInt, 1), s.cursor.y);
 
     {
         const contents = try s.dumpStringAlloc(alloc, .{ .active = .{} });
@@ -7447,7 +7487,7 @@ test "Screen: resize less cols no scrollback pull" {
     // Wrapping needs more rows than we have so the top of the active
     // area still scrolls off as usual.
     try s.resize(.{ .cols = 5, .rows = 3, .pull_scrollback = false });
-    try testing.expectEqual(@as(size.CellCountInt, 2), s.cursor.y);
+    try testing.expectEqual(@as(size.RowInt, 2), s.cursor.y);
 
     {
         const contents = try s.dumpStringAlloc(alloc, .{ .active = .{} });
@@ -7621,7 +7661,7 @@ test "Screen: resize more rows with populated scrollback" {
     {
         const list_cell = s.pages.getCell(.{ .active = .{
             .x = s.cursor.x,
-            .y = s.cursor.y,
+            .y = @intCast(s.cursor.y),
         } }).?;
         try testing.expectEqual(@as(u21, '4'), list_cell.cell.content.codepoint.data);
     }
@@ -7633,7 +7673,7 @@ test "Screen: resize more rows with populated scrollback" {
     {
         const list_cell = s.pages.getCell(.{ .active = .{
             .x = s.cursor.x,
-            .y = s.cursor.y,
+            .y = @intCast(s.cursor.y),
         } }).?;
         try testing.expectEqual(@as(u21, '4'), list_cell.cell.content.codepoint.data);
     }
@@ -7708,7 +7748,7 @@ test "Screen: resize (no reflow) more cols with scrollback scrolled up" {
 
     // Cursor at bottom
     try testing.expectEqual(@as(size.CellCountInt, 1), s.cursor.x);
-    try testing.expectEqual(@as(size.CellCountInt, 2), s.cursor.y);
+    try testing.expectEqual(@as(size.RowInt, 2), s.cursor.y);
 
     s.scroll(.{ .delta_row = -4 });
     {
@@ -7726,7 +7766,7 @@ test "Screen: resize (no reflow) more cols with scrollback scrolled up" {
 
     // Cursor remains at bottom
     try testing.expectEqual(@as(size.CellCountInt, 1), s.cursor.x);
-    try testing.expectEqual(@as(size.CellCountInt, 2), s.cursor.y);
+    try testing.expectEqual(@as(size.RowInt, 2), s.cursor.y);
 }
 
 // https://github.com/mitchellh/ghostty/issues/1159
@@ -7742,7 +7782,7 @@ test "Screen: resize (no reflow) less cols with scrollback scrolled up" {
 
     // Cursor at bottom
     try testing.expectEqual(@as(size.CellCountInt, 1), s.cursor.x);
-    try testing.expectEqual(@as(size.CellCountInt, 2), s.cursor.y);
+    try testing.expectEqual(@as(size.RowInt, 2), s.cursor.y);
 
     s.scroll(.{ .delta_row = -4 });
     {
@@ -7765,7 +7805,7 @@ test "Screen: resize (no reflow) less cols with scrollback scrolled up" {
 
     // Cursor remains at bottom
     try testing.expectEqual(@as(size.CellCountInt, 1), s.cursor.x);
-    try testing.expectEqual(@as(size.CellCountInt, 2), s.cursor.y);
+    try testing.expectEqual(@as(size.RowInt, 2), s.cursor.y);
 
     // Old implementation doesn't do this but it makes sense to me:
     // {
@@ -7844,7 +7884,7 @@ test "Screen: resize more cols with reflow that fits full width" {
     {
         const list_cell = s.pages.getCell(.{ .active = .{
             .x = s.cursor.x,
-            .y = s.cursor.y,
+            .y = @intCast(s.cursor.y),
         } }).?;
         try testing.expectEqual(@as(u21, '2'), list_cell.cell.content.codepoint.data);
     }
@@ -7859,7 +7899,7 @@ test "Screen: resize more cols with reflow that fits full width" {
 
     // Our cursor should've moved
     try testing.expectEqual(@as(usize, 5), s.cursor.x);
-    try testing.expectEqual(@as(usize, 0), s.cursor.y);
+    try testing.expectEqual(@as(size.RowInt, 0), s.cursor.y);
 }
 
 test "Screen: resize more cols with reflow that ends in newline" {
@@ -7885,7 +7925,7 @@ test "Screen: resize more cols with reflow that ends in newline" {
     {
         const list_cell = s.pages.getCell(.{ .active = .{
             .x = s.cursor.x,
-            .y = s.cursor.y,
+            .y = @intCast(s.cursor.y),
         } }).?;
         try testing.expectEqual(@as(u21, '3'), list_cell.cell.content.codepoint.data);
     }
@@ -7902,7 +7942,7 @@ test "Screen: resize more cols with reflow that ends in newline" {
     {
         const list_cell = s.pages.getCell(.{ .active = .{
             .x = s.cursor.x,
-            .y = s.cursor.y,
+            .y = @intCast(s.cursor.y),
         } }).?;
         try testing.expectEqual(@as(u21, '3'), list_cell.cell.content.codepoint.data);
     }
@@ -7924,7 +7964,7 @@ test "Screen: resize more cols with reflow that forces more wrapping" {
     {
         const list_cell = s.pages.getCell(.{ .active = .{
             .x = s.cursor.x,
-            .y = s.cursor.y,
+            .y = @intCast(s.cursor.y),
         } }).?;
         try testing.expectEqual(@as(u21, '2'), list_cell.cell.content.codepoint.data);
     }
@@ -7948,7 +7988,7 @@ test "Screen: resize more cols with reflow that forces more wrapping" {
 
     // Our cursor should've moved
     try testing.expectEqual(@as(size.CellCountInt, 5), s.cursor.x);
-    try testing.expectEqual(@as(size.CellCountInt, 0), s.cursor.y);
+    try testing.expectEqual(@as(size.RowInt, 0), s.cursor.y);
 }
 
 test "Screen: resize more cols with reflow that unwraps multiple times" {
@@ -7967,7 +8007,7 @@ test "Screen: resize more cols with reflow that unwraps multiple times" {
     {
         const list_cell = s.pages.getCell(.{ .active = .{
             .x = s.cursor.x,
-            .y = s.cursor.y,
+            .y = @intCast(s.cursor.y),
         } }).?;
         try testing.expectEqual(@as(u21, '3'), list_cell.cell.content.codepoint.data);
     }
@@ -7991,7 +8031,7 @@ test "Screen: resize more cols with reflow that unwraps multiple times" {
 
     // Our cursor should've moved
     try testing.expectEqual(@as(size.CellCountInt, 10), s.cursor.x);
-    try testing.expectEqual(@as(size.CellCountInt, 0), s.cursor.y);
+    try testing.expectEqual(@as(size.RowInt, 0), s.cursor.y);
 }
 
 test "Screen: resize more cols with populated scrollback" {
@@ -8016,7 +8056,7 @@ test "Screen: resize more cols with populated scrollback" {
     {
         const list_cell = s.pages.getCell(.{ .active = .{
             .x = s.cursor.x,
-            .y = s.cursor.y,
+            .y = @intCast(s.cursor.y),
         } }).?;
         try testing.expectEqual(@as(u21, '5'), list_cell.cell.content.codepoint.data);
     }
@@ -8034,7 +8074,7 @@ test "Screen: resize more cols with populated scrollback" {
     {
         const list_cell = s.pages.getCell(.{ .active = .{
             .x = s.cursor.x,
-            .y = s.cursor.y,
+            .y = @intCast(s.cursor.y),
         } }).?;
         try testing.expectEqual(@as(u21, '5'), list_cell.cell.content.codepoint.data);
     }
@@ -8137,7 +8177,7 @@ test "Screen: resize more cols with reflow" {
     {
         const list_cell = s.pages.getCell(.{ .active = .{
             .x = s.cursor.x,
-            .y = s.cursor.y,
+            .y = @intCast(s.cursor.y),
         } }).?;
         try testing.expectEqual(@as(u32, 'E'), list_cell.cell.content.codepoint.data);
     }
@@ -8161,7 +8201,7 @@ test "Screen: resize more cols with reflow" {
 
     // Our cursor should've moved
     try testing.expectEqual(@as(size.CellCountInt, 2), s.cursor.x);
-    try testing.expectEqual(@as(size.CellCountInt, 2), s.cursor.y);
+    try testing.expectEqual(@as(size.RowInt, 2), s.cursor.y);
 }
 
 test "Screen: resize errors preserve state" {
@@ -8381,7 +8421,7 @@ test "Screen: resize more rows and cols with wrapping" {
     // Reflow leaves room after the last printed cell.
     try testing.expect(!s.cursor.pending_wrap);
     try testing.expectEqual(@as(size.CellCountInt, 4), s.cursor.x);
-    try testing.expectEqual(@as(size.CellCountInt, 1), s.cursor.y);
+    try testing.expectEqual(@as(size.RowInt, 1), s.cursor.y);
 
     {
         const contents = try s.dumpStringAlloc(alloc, .{ .viewport = .{} });
@@ -8444,7 +8484,7 @@ test "Screen: resize less rows moving cursor" {
     {
         const list_cell = s.pages.getCell(.{ .active = .{
             .x = s.cursor.x,
-            .y = s.cursor.y,
+            .y = @intCast(s.cursor.y),
         } }).?;
         try testing.expectEqual(@as(u32, 'I'), list_cell.cell.content.codepoint.data);
     }
@@ -8467,7 +8507,7 @@ test "Screen: resize less rows moving cursor" {
 
     // Cursor should be on the last line
     try testing.expectEqual(@as(size.CellCountInt, 1), s.cursor.x);
-    try testing.expectEqual(@as(size.CellCountInt, 0), s.cursor.y);
+    try testing.expectEqual(@as(size.RowInt, 0), s.cursor.y);
 }
 
 test "Screen: resize less rows with empty scrollback" {
@@ -8543,7 +8583,7 @@ test "Screen: resize less rows with full scrollback" {
     }
 
     try testing.expectEqual(@as(size.CellCountInt, 4), s.cursor.x);
-    try testing.expectEqual(@as(size.CellCountInt, 2), s.cursor.y);
+    try testing.expectEqual(@as(size.RowInt, 2), s.cursor.y);
 
     // Resize
     try s.resize(.{ .cols = 5, .rows = 2 });
@@ -8551,7 +8591,7 @@ test "Screen: resize less rows with full scrollback" {
     // Cursor should stay in the same relative place (bottom of the
     // screen, same character).
     try testing.expectEqual(@as(size.CellCountInt, 4), s.cursor.x);
-    try testing.expectEqual(@as(size.CellCountInt, 1), s.cursor.y);
+    try testing.expectEqual(@as(size.RowInt, 1), s.cursor.y);
 
     {
         const contents = try s.dumpStringAlloc(alloc, .{ .screen = .{} });
@@ -8613,7 +8653,7 @@ test "Screen: resize less cols with reflow but row space" {
     {
         const list_cell = s.pages.getCell(.{ .active = .{
             .x = s.cursor.x,
-            .y = s.cursor.y,
+            .y = @intCast(s.cursor.y),
         } }).?;
         try testing.expectEqual(@as(u32, 'D'), list_cell.cell.content.codepoint.data);
     }
@@ -8634,7 +8674,7 @@ test "Screen: resize less cols with reflow but row space" {
 
     // Cursor should be on the last line
     try testing.expectEqual(@as(size.CellCountInt, 1), s.cursor.x);
-    try testing.expectEqual(@as(size.CellCountInt, 1), s.cursor.y);
+    try testing.expectEqual(@as(size.RowInt, 1), s.cursor.y);
 }
 
 test "Screen: resize less cols with reflow with trimmed rows" {
@@ -8736,7 +8776,7 @@ test "Screen: resize less cols with reflow and scrollback" {
     {
         const list_cell = s.pages.getCell(.{ .active = .{
             .x = s.cursor.x,
-            .y = s.cursor.y,
+            .y = @intCast(s.cursor.y),
         } }).?;
         try testing.expectEqual(@as(u32, 'E'), list_cell.cell.content.codepoint.data);
     }
@@ -8752,7 +8792,7 @@ test "Screen: resize less cols with reflow and scrollback" {
 
     // Cursor should be on the last line
     try testing.expectEqual(@as(size.CellCountInt, 1), s.cursor.x);
-    try testing.expectEqual(@as(size.CellCountInt, 2), s.cursor.y);
+    try testing.expectEqual(@as(size.RowInt, 2), s.cursor.y);
 }
 
 test "Screen: resize less cols with reflow previously wrapped and scrollback" {
@@ -8779,7 +8819,7 @@ test "Screen: resize less cols with reflow previously wrapped and scrollback" {
     {
         const list_cell = s.pages.getCell(.{ .active = .{
             .x = s.cursor.x,
-            .y = s.cursor.y,
+            .y = @intCast(s.cursor.y),
         } }).?;
         try testing.expectEqual(@as(u32, 'H'), list_cell.cell.content.codepoint.data);
     }
@@ -8801,11 +8841,11 @@ test "Screen: resize less cols with reflow previously wrapped and scrollback" {
 
     // Cursor should be on the last line
     try testing.expectEqual(@as(size.CellCountInt, 0), s.cursor.x);
-    try testing.expectEqual(@as(size.CellCountInt, 2), s.cursor.y);
+    try testing.expectEqual(@as(size.RowInt, 2), s.cursor.y);
     {
         const list_cell = s.pages.getCell(.{ .active = .{
             .x = s.cursor.x,
-            .y = s.cursor.y,
+            .y = @intCast(s.cursor.y),
         } }).?;
         try testing.expectEqual(@as(u32, 'H'), list_cell.cell.content.codepoint.data);
     }
@@ -8838,7 +8878,7 @@ test "Screen: resize less cols with scrollback keeps cursor row" {
 
     // Cursor should be on the last line
     try testing.expectEqual(@as(size.CellCountInt, 0), s.cursor.x);
-    try testing.expectEqual(@as(size.CellCountInt, 0), s.cursor.y);
+    try testing.expectEqual(@as(size.RowInt, 0), s.cursor.y);
 }
 
 test "Screen: resize more rows, less cols with reflow with scrollback" {
@@ -9052,12 +9092,12 @@ test "Screen: resize less cols reflows cursor after wrapped text" {
 
     for (0..30) |_| try s.testWriteString("a");
 
-    try testing.expectEqual(@as(usize, 0), s.cursor.y);
+    try testing.expectEqual(@as(size.RowInt, 0), s.cursor.y);
     try testing.expectEqual(@as(usize, 30), s.cursor.x);
 
     try s.resize(.{ .cols = 25, .rows = 7 });
 
-    try testing.expectEqual(@as(usize, 1), s.cursor.y);
+    try testing.expectEqual(@as(size.RowInt, 1), s.cursor.y);
     try testing.expectEqual(@as(usize, 5), s.cursor.x);
 }
 
@@ -9071,12 +9111,12 @@ test "Screen: resize less cols reflows cursor after empty cells" {
     try s.testWriteString("abc");
     s.cursorRight(6);
 
-    try testing.expectEqual(@as(usize, 0), s.cursor.y);
+    try testing.expectEqual(@as(size.RowInt, 0), s.cursor.y);
     try testing.expectEqual(@as(usize, 9), s.cursor.x);
 
     try s.resize(.{ .cols = 5, .rows = 3 });
 
-    try testing.expectEqual(@as(usize, 1), s.cursor.y);
+    try testing.expectEqual(@as(size.RowInt, 1), s.cursor.y);
     try testing.expectEqual(@as(usize, 4), s.cursor.x);
 }
 

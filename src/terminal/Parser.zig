@@ -81,6 +81,10 @@ pub const Action = union(enum) {
         intermediates: []u8,
         params: []u16,
         params_sep: SepList,
+        /// Parameters written with a leading minus sign. Only the first
+        /// parameter accepts a sign (see `CSI > Pr ; Pc $ H`); every other
+        /// bit is zero. The value itself stays unsigned in `params`.
+        params_neg: NegList,
         final: u8,
 
         /// The list of separators used for CSI params. The value of the
@@ -88,6 +92,10 @@ pub const Action = union(enum) {
         /// the separator AFTER that param. For example: 0;4:3 would have
         /// index 1 set.
         pub const SepList = std.bit_set.Static(MAX_PARAMS);
+
+        /// The list of parameters that carry a minus sign. Bit `i` is set
+        /// when parameter `i` was written as `-value`.
+        pub const NegList = std.bit_set.Static(MAX_PARAMS);
 
         /// The separator used for CSI params.
         pub const Sep = enum(u1) { semicolon = 0, colon = 1 };
@@ -218,6 +226,8 @@ intermediates_idx: u8,
 /// Param tracking, building
 params: [MAX_PARAMS]u16,
 params_sep: Action.CSI.SepList,
+/// Parameters written with a leading minus sign (bit per parameter).
+params_neg: Action.CSI.NegList,
 params_idx: u8,
 param_acc: u16,
 param_acc_idx: u8,
@@ -230,6 +240,7 @@ pub fn init() Parser {
         .state = .ground,
         .intermediates_idx = 0,
         .params_sep = .empty,
+        .params_neg = .empty,
         .params_idx = 0,
         .param_acc = 0,
         .param_acc_idx = 0,
@@ -337,6 +348,17 @@ inline fn doAction(self: *Parser, action: TransitionAction, c: u8) ?Action {
             break :collect null;
         },
         .param => param: {
+            // A leading minus sign on the first parameter. Only the first
+            // parameter takes a sign: that is the row of the Ghostty-private
+            // `CSI > Pr ; Pc $ H`, whose Pr may name a line above the top of
+            // the scrolling region. Anywhere else a minus is ignored.
+            if (c == '-') {
+                if (self.params_idx == 0 and self.param_acc_idx == 0) {
+                    self.params_neg.set(0);
+                }
+                break :param null;
+            }
+
             // Semicolon separates parameters. If we encounter a semicolon
             // we need to store and move on to the next parameter.
             if (c == ';' or c == ':') {
@@ -385,6 +407,7 @@ inline fn doAction(self: *Parser, action: TransitionAction, c: u8) ?Action {
                     .intermediates = self.intermediates[0..self.intermediates_idx],
                     .params = self.params[0..self.params_idx],
                     .params_sep = self.params_sep,
+                    .params_neg = self.params_neg,
                     .final = c,
                 },
             };
@@ -427,6 +450,7 @@ pub inline fn clear(self: *Parser) void {
     self.intermediates_idx = 0;
     self.params_idx = 0;
     self.params_sep = .empty;
+    self.params_neg = .empty;
     self.param_acc = 0;
     self.param_acc_idx = 0;
 }

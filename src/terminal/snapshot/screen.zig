@@ -219,6 +219,7 @@ const TerminalPageList = @import("../PageList.zig");
 const TerminalScreen = @import("../Screen.zig");
 const TerminalScreenKey = @import("../ScreenSet.zig").Key;
 const terminal_style = @import("../style.zig");
+const terminal_size = @import("../size.zig");
 
 const TerminalHyperlink = terminal_hyperlink.Hyperlink;
 const TerminalStyle = terminal_style.Style;
@@ -393,12 +394,21 @@ pub fn decode(
         // Convert the payload-relative cursor position into the tracked native
         // pin and page-local row/cell pointers required by TerminalScreen.
         const cursor: TerminalScreen.Cursor = cursor: {
-            const y = @min(header.cursor_y, options.rows - 1);
+            const want = @min(
+                @as(terminal_size.RowInt, header.cursor_y),
+                @as(terminal_size.RowInt, options.rows) - 1,
+            );
 
-            // The active area can temporarily contain mixed-width pages after
-            // a reflow. Locate the row at column zero, then clamp the encoded
-            // x coordinate to the width of that physical page.
-            const row_pin = pages.pin(.{ .active = .{ .y = y } }) orelse unreachable;
+            // A negative row is a scrollback row above the active area. The
+            // SCREEN suffix normally starts at the active top, so a cursor
+            // above it may name a row only the later HISTORY pages carry;
+            // such a cursor clamps to the active top until those arrive.
+            // The active area can also temporarily contain mixed-width pages
+            // after a reflow, so the encoded x is clamped to the width of the
+            // physical page the row is on.
+            const row_pin = pages.pinAtActiveRow(want, 0) orelse
+                pages.pinAtActiveRow(0, 0) orelse unreachable;
+            const y = pages.activeRowOfPin(row_pin) orelse 0;
             const x = @min(header.cursor_x, row_pin.node.cols() - 1);
             const pin = try pages.trackPin(.{
                 .node = row_pin.node,
@@ -779,7 +789,10 @@ pub const SavedCursor = struct {
     }
 
     x: u16,
-    y: u16,
+    // Signed: a cursor can sit above the active area in the scrollback
+    // (see `size.RowInt`), which no unsigned row could name. Non-negative
+    // values are byte-for-byte the same as the unsigned field this replaces.
+    y: i16,
     pen: TerminalStyle,
     flags: Flags,
     charset: TerminalScreen.CharsetState,
@@ -802,7 +815,7 @@ pub const SavedCursor = struct {
     fn init(value: TerminalScreen.SavedCursor) SavedCursor {
         return .{
             .x = value.x,
-            .y = value.y,
+            .y = @intCast(value.y),
             .pen = value.style,
             .flags = .{
                 .protected = value.protected,
@@ -821,7 +834,7 @@ pub const SavedCursor = struct {
         const x = @min(self.x, cols - 1);
         return .{
             .x = x,
-            .y = @min(self.y, rows - 1),
+            .y = @min(@as(terminal_size.RowInt, self.y), @as(terminal_size.RowInt, rows) - 1),
             .style = self.pen,
             .protected = self.flags.protected,
             .pending_wrap = self.flags.pending_wrap and x == cols - 1,
@@ -841,7 +854,7 @@ pub const SavedCursor = struct {
         const charset = try encodeCharsetState(self.charset);
 
         try io.writeInt(writer, u16, self.x);
-        try io.writeInt(writer, u16, self.y);
+        try io.writeInt(writer, i16, self.y);
         try style.encode(self.pen, writer);
         try writer.writeByte(@bitCast(self.flags));
         try io.writeInt(writer, u16, charset);
@@ -851,7 +864,7 @@ pub const SavedCursor = struct {
     pub fn decode(reader: *std.Io.Reader) PayloadDecodeError!SavedCursor {
         return .{
             .x = try io.readInt(reader, u16),
-            .y = try io.readInt(reader, u16),
+            .y = try io.readInt(reader, i16),
             .pen = (try style.decodeOrNull(reader)) orelse .{},
             .flags = try Flags.decode(reader),
             .charset = decodeCharsetState(
@@ -893,7 +906,10 @@ pub const Header = struct {
     /// SCREEN overlap.
     history_rows: u64,
     cursor_x: u16,
-    cursor_y: u16,
+    // Signed: a cursor can sit above the active area in the scrollback
+    // (see `size.RowInt`), which no unsigned row could name. Non-negative
+    // values are byte-for-byte the same as the unsigned field this replaces.
+    cursor_y: i16,
     cursor_style: TerminalScreen.CursorStyle,
     cursor_flags: CursorFlags,
     cursor_pen: TerminalStyle,
@@ -917,7 +933,7 @@ pub const Header = struct {
                 screen.pages.total_rows - screen.pages.rows,
             ),
             .cursor_x = screen.cursor.x,
-            .cursor_y = screen.cursor.y,
+            .cursor_y = @intCast(screen.cursor.y),
             .cursor_style = screen.cursor.cursor_style,
             .cursor_flags = .init(&screen.cursor),
             .cursor_pen = screen.cursor.style,
@@ -958,7 +974,7 @@ pub const Header = struct {
         try io.writeInt(writer, u16, self.page_count);
         try io.writeInt(writer, u64, self.history_rows);
         try io.writeInt(writer, u16, self.cursor_x);
-        try io.writeInt(writer, u16, self.cursor_y);
+        try io.writeInt(writer, i16, self.cursor_y);
 
         // Current cursor rendering state.
         try writer.writeByte(@intCast(@backingInt(self.cursor_style)));
@@ -1005,7 +1021,7 @@ pub const Header = struct {
         const page_count = try io.readInt(reader, u16);
         const history_rows = try io.readInt(reader, u64);
         const cursor_x = try io.readInt(reader, u16);
-        const cursor_y = try io.readInt(reader, u16);
+        const cursor_y = try io.readInt(reader, i16);
 
         // Current cursor rendering state.
         const cursor_style = enumFromInt(
@@ -2036,10 +2052,10 @@ test "SCREEN restoration normalizes invalid cursor positions" {
 
     const Case = struct {
         x: u16,
-        y: u16,
+        y: i16,
         pending_wrap: bool,
         expected_x: u16,
-        expected_y: u16,
+        expected_y: i16,
         expected_pending_wrap: bool,
     };
     const cases = [_]Case{
@@ -2047,7 +2063,7 @@ test "SCREEN restoration normalizes invalid cursor positions" {
         // valid there and can be retained.
         .{
             .x = std.math.maxInt(u16),
-            .y = std.math.maxInt(u16),
+            .y = std.math.maxInt(i16),
             .pending_wrap = true,
             .expected_x = 1,
             .expected_y = 1,
@@ -2187,7 +2203,7 @@ test "SCREEN clamps a decoded saved cursor to terminal dimensions" {
     try header.encode(screen_payload);
     try (SavedCursor{
         .x = std.math.maxInt(u16),
-        .y = std.math.maxInt(u16),
+        .y = std.math.maxInt(i16),
         .pen = .{},
         .flags = .{ .pending_wrap = true },
         .charset = .{},

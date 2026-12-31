@@ -840,7 +840,15 @@ pub const RenderState = struct {
         self.rows = s.pages.rows;
         self.cols = s.pages.cols;
         self.viewport_pin = viewport_pin;
-        self.cursor.active = .{ .x = s.cursor.x, .y = s.cursor.y };
+
+        // `active` is documented as the position within the active area. A
+        // cursor above the active area (in the scrollback) has no such
+        // position; its true location is still carried by the pin, and the
+        // viewport position below reports whether it is visible.
+        self.cursor.active = .{
+            .x = s.cursor.x,
+            .y = @intCast(@max(s.cursor.y, 0)),
+        };
         self.cursor.cell = s.cursor.page_cell.*;
         self.cursor.style = s.cursor.style;
         self.cursor.visual_style = s.cursor.cursor_style;

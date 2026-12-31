@@ -1271,7 +1271,7 @@ pub const ImageStorage = struct {
                     t,
                     .{ .active = .{
                         .x = t.screens.active.cursor.x,
-                        .y = t.screens.active.cursor.y,
+                        .y = @intCast(t.screens.active.cursor.y),
                     } },
                     delete_images,
                     {},
