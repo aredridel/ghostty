@@ -3513,6 +3513,14 @@ pub fn insertLines(self: *Terminal, count: usize) void {
         // Move our pin up to the next row.
         if (cur_p.up(1)) |p| cur_p.* = p;
     }
+
+    if (!left_right) {
+        self.screens.active.moveMarksForLineInsert(
+            @intCast(start_y),
+            @intCast(self.scrolling_region.bottom),
+            adjusted_count,
+        );
+    }
 }
 
 /// Removes amount lines from the current cursor row down. The remaining lines
@@ -3683,6 +3691,14 @@ pub fn deleteLines(self: *Terminal, count: usize) void {
         y += 1;
         // Move our pin down to the next row.
         if (cur_p.down(1)) |p| cur_p.* = p;
+    }
+
+    if (!left_right) {
+        self.screens.active.moveMarksForLineDelete(
+            @intCast(start_y),
+            @intCast(self.scrolling_region.bottom),
+            adjusted_count,
+        );
     }
 }
 
@@ -4043,16 +4059,46 @@ pub fn insertLogicalLines(self: *Terminal, count_req: usize) void {
     if (screen.no_scrollback) return;
 
     const count = @max(count_req, 1);
+    screen.cursorReload();
     const line = screen.pages.logicalLineAt(screen.cursorScreenRow()) catch return;
-    const top = line.start;
+    const start = line.start;
+    const cursor_x = screen.cursor.x;
+    const active_top = screen.pages.activeTopRow();
 
-    var i: usize = 0;
-    while (i < count) : (i += 1) {
-        screen.pages.insertRow(.{ .screen = .{ .x = 0, .y = top } }) catch break;
+    if (start < active_top) {
+        // Inserting in scrollback grows history; the active area keeps its
+        // contents anchored at the bottom.
+        var i: usize = 0;
+        while (i < count) : (i += 1) {
+            screen.pages.insertRow(.{ .screen = .{ .x = 0, .y = start } }) catch break;
+        }
+    } else {
+        const region_top = active_top + @as(u32, @intCast(self.scrolling_region.top));
+        const region_bottom = active_top + @as(u32, @intCast(self.scrolling_region.bottom));
+        if (start < region_top or start > region_bottom) return;
+
+        // Conventional insert-lines within the scrolling region: rows below
+        // the inserted blank lines shift down and rows past the region bottom
+        // leave the screen.
+        const rem: usize = @as(usize, @intCast(region_bottom - start)) + 1;
+        const c = @min(count, rem);
+        var inserted: usize = 0;
+        while (inserted < c) : (inserted += 1) {
+            screen.pages.insertRow(.{ .screen = .{ .x = 0, .y = start } }) catch break;
+        }
+        if (inserted > 0) {
+            const drop_start = region_bottom + 1;
+            const drop_end = drop_start + @as(u32, @intCast(inserted));
+            screen.dropMarksInScreenRows(drop_start, drop_end);
+            var removed: usize = 0;
+            while (removed < inserted) : (removed += 1) {
+                screen.pages.deleteRow(.{ .screen = .{ .x = 0, .y = drop_start } }) catch break;
+            }
+        }
     }
 
     screen.cursor.pending_wrap = false;
-    screen.cursorReload();
+    screen.cursorAbsolute(cursor_x, screen.screenRowToActive(start));
     screen.assertIntegrity();
 }
 
@@ -4070,29 +4116,86 @@ pub fn deleteLogicalLines(self: *Terminal, count_req: usize) void {
     if (screen.no_scrollback) return;
 
     const count = @max(count_req, 1);
-    var i: usize = 0;
-    while (i < count) : (i += 1) {
-        // Each delete moves the cursor's tracked pin (or shifts the rows
-        // below it up), so the cached row is stale from the last iteration.
-        // Reload it before asking which line the cursor is on now.
-        screen.cursorReload();
-        const line = screen.pages.logicalLineAt(screen.cursorScreenRow()) catch break;
-        // A mark on a deleted line is lost: the line left the terminal.
-        screen.dropMarksInScreenRows(line.start, line.end);
-        var remaining: usize = line.end - line.start;
-        while (remaining > 0) : (remaining -= 1) {
-            screen.pages.deleteRow(.{ .screen = .{ .x = 0, .y = line.start } }) catch break;
+    screen.cursorReload();
+    const lines = screen.pages.logicalLines() catch return;
+    if (lines.len == 0) return;
+    const idx = lineIndexAt(lines, screen.cursorScreenRow());
+    const start = lines[idx].start;
+    const cursor_x = screen.cursor.x;
+    const active_top = screen.pages.activeTopRow();
+    const orig_total = screen.pages.total_rows;
+    var h: usize = 0;
+
+    if (start >= active_top) {
+        const region_top = active_top + @as(u32, @intCast(self.scrolling_region.top));
+        const region_bottom = active_top + @as(u32, @intCast(self.scrolling_region.bottom));
+        if (start < region_top or start > region_bottom) return;
+
+        // Count the physical rows of the requested logical lines within the
+        // scrolling region; rows past the region bottom are not touched.
+        var li = idx;
+        var taken: usize = 0;
+        while (taken < count and li < lines.len) : ({
+            taken += 1;
+            li += 1;
+        }) {
+            const l = lines[li];
+            if (l.start > region_bottom) break;
+            const piece_end = @min(l.end, region_bottom + 1);
+            const piece_start = @max(l.start, start);
+            if (piece_end > piece_start) h += piece_end - piece_start;
+            if (l.end > region_bottom + 1) break;
+        }
+        if (h == 0) return;
+
+        screen.dropMarksInScreenRows(start, start + @as(u32, @intCast(h)));
+
+        if (region_bottom + 1 < orig_total) {
+            // Rows below the scrolling region stay in place: make room at
+            // the region bottom first, then remove the target rows.
+            var filled: usize = 0;
+            while (filled < h) : (filled += 1) {
+                screen.pages.insertRow(.{ .screen = .{ .x = 0, .y = region_bottom + 1 } }) catch break;
+            }
+            var deleted: usize = 0;
+            while (deleted < filled) : (deleted += 1) {
+                screen.pages.deleteRow(.{ .screen = .{ .x = 0, .y = start } }) catch break;
+            }
+        } else {
+            // The region ends at the screen bottom: delete the rows and
+            // restore the screen height with blanks at the bottom.
+            var deleted: usize = 0;
+            while (deleted < h) : (deleted += 1) {
+                screen.pages.deleteRow(.{ .screen = .{ .x = 0, .y = start } }) catch break;
+            }
+            while (screen.pages.total_rows < orig_total) {
+                _ = screen.pages.grow() catch break;
+            }
+        }
+    } else {
+        // Scrollback deletion shrinks history; the active area stays anchored.
+        var li = idx;
+        var taken: usize = 0;
+        while (taken < count and li < lines.len) : ({
+            taken += 1;
+            li += 1;
+        }) {
+            const l = lines[li];
+            h += l.end - l.start;
+        }
+        if (h == 0) return;
+
+        screen.dropMarksInScreenRows(start, start + @as(u32, @intCast(h)));
+        var deleted: usize = 0;
+        while (deleted < h) : (deleted += 1) {
+            screen.pages.deleteRow(.{ .screen = .{ .x = 0, .y = start } }) catch break;
         }
     }
 
     screen.cursor.pending_wrap = false;
-    screen.cursorReload();
-
-    // A delete at the bottom of the screen can leave the cursor past the last
-    // row; clamp it to the screen bottom as the spec requires.
-    if (screen.cursor.y >= screen.pages.rows) {
-        screen.cursorAbsolute(screen.cursor.x, screen.pages.rows - 1);
-    }
+    const total_after = screen.pages.total_rows;
+    const target_row = @min(start, @as(u32, @intCast(total_after - 1)));
+    screen.cursorAbsolute(cursor_x, screen.screenRowToActive(target_row));
     screen.assertIntegrity();
 }
 
@@ -19690,7 +19793,7 @@ test "Terminal: logical line insert and delete" {
 
     // Put the cursor on the line "bb" and insert one blank logical line
     // before it. The blank line appears at the cursor's old row, and the
-    // cursor's line moves down with it.
+    // cursor stays on the inserted blank line while "bb" moves down.
     stream.nextSlice("\x1b[>2;1$H\x1b[>1$L");
     {
         const str = try t.screens.active.dumpStringAlloc(alloc, .{ .screen = .{} });
@@ -19698,17 +19801,115 @@ test "Terminal: logical line insert and delete" {
         try testing.expectEqualStrings("aa\n\nbb\ncc", str);
     }
 
-    // The cursor stays on its own line ("bb"), which moved down one row.
-    try testing.expectEqual(@as(u32, 2), t.screens.active.cursorScreenRow());
+    // The cursor is on the inserted blank line.
+    try testing.expectEqual(@as(u32, 1), t.screens.active.cursorScreenRow());
 
     // Delete the inserted blank line: put the cursor on it and delete one
     // logical line.
-    stream.nextSlice("\x1b[>1;1$H\x1b[>1$M");
+    stream.nextSlice("\x1b[>2;1$H\x1b[>1$M");
     {
         const str = try t.screens.active.dumpStringAlloc(alloc, .{ .screen = .{} });
         defer alloc.free(str);
         try testing.expectEqualStrings("aa\nbb\ncc", str);
     }
+}
+
+test "Terminal: logical line insert and delete keep the active area and marks" {
+    const alloc = testing.allocator;
+    var t = try init(testing.io, alloc, .{
+        .rows = 3,
+        .cols = 10,
+        .max_scrollback_lines = 100,
+    });
+    defer t.deinit(alloc);
+
+    var stream = t.vtStream();
+    defer stream.deinit();
+    stream.nextSlice("r0\r\nr1\r\nr2\r\nr3\r\nr4\r\nr5\r\nr6\r\nr7");
+    stream.nextSlice("\x1b]7502;S;r5;1;1\x1b\\");
+    stream.nextSlice("\x1b]7502;S;r6;2;1\x1b\\");
+    stream.nextSlice("\x1b]7502;S;r7;3;1\x1b\\");
+
+    // Insert a blank line on the active line "r6": rows below shift down,
+    // "r7" leaves the screen bottom, and scrollback stays put.
+    stream.nextSlice("\x1b[>2;1$H\x1b[>1$L");
+    const after_insert = try t.screens.active.dumpStringAlloc(alloc, .{ .screen = .{} });
+    defer alloc.free(after_insert);
+    try testing.expectEqualStrings("r0\nr1\nr2\nr3\nr4\nr5\n\nr6", after_insert);
+    try testing.expectEqual(@as(u32, 6), t.screens.active.cursorScreenRow());
+
+    const r5 = t.markCommand(.{ .query = .{ .tag = "r5", .terminator = .st } });
+    try testing.expectEqual(@as(i16, 1), r5.query.position.?.line);
+    const r6 = t.markCommand(.{ .query = .{ .tag = "r6", .terminator = .st } });
+    try testing.expectEqual(@as(i16, 3), r6.query.position.?.line);
+    const r7 = t.markCommand(.{ .query = .{ .tag = "r7", .terminator = .st } });
+    try testing.expect(r7.query.position == null);
+
+    // Delete "r6": the rows below pull up and a blank fills the bottom.
+    stream.nextSlice("\x1b[>3;1$H\x1b[>1$M");
+    const after_delete = try t.screens.active.dumpStringAlloc(alloc, .{ .screen = .{} });
+    defer alloc.free(after_delete);
+    try testing.expectEqualStrings("r0\nr1\nr2\nr3\nr4\nr5", after_delete);
+    try testing.expectEqual(@as(u32, 7), t.screens.active.cursorScreenRow());
+    const r6_gone = t.markCommand(.{ .query = .{ .tag = "r6", .terminator = .st } });
+    try testing.expect(r6_gone.query.position == null);
+    const r5_moved = t.markCommand(.{ .query = .{ .tag = "r5", .terminator = .st } });
+    try testing.expectEqual(@as(i16, 1), r5_moved.query.position.?.line);
+}
+
+test "Terminal: standard insert and delete lines move indexed marks" {
+    const alloc = testing.allocator;
+    var t = try init(testing.io, alloc, .{
+        .rows = 5,
+        .cols = 20,
+        .max_scrollback_lines = 100,
+    });
+    defer t.deinit(alloc);
+
+    var stream = t.vtStream();
+    defer stream.deinit();
+    stream.nextSlice("aa\r\nbb\r\ncc\r\ndd\r\nee");
+    stream.nextSlice("\x1b]7502;S;bb;2;1\x1b\\");
+    stream.nextSlice("\x1b]7502;S;cc;3;1\x1b\\");
+    stream.nextSlice("\x1b]7502;S;dd;4;1\x1b\\");
+    stream.nextSlice("\x1b]7502;S;ee;5;1\x1b\\");
+
+    // Insert two lines at row 2 (1-based row 3): "cc" moves down two rows,
+    // "dd" and "ee" are pushed past the bottom and their marks are lost.
+    stream.nextSlice("\x1b[3;1H\x1b[2L");
+    const bb = t.markCommand(.{ .query = .{ .tag = "bb", .terminator = .st } });
+    try testing.expectEqual(@as(i16, 2), bb.query.position.?.line);
+    const cc = t.markCommand(.{ .query = .{ .tag = "cc", .terminator = .st } });
+    try testing.expectEqual(@as(i16, 5), cc.query.position.?.line);
+    const dd = t.markCommand(.{ .query = .{ .tag = "dd", .terminator = .st } });
+    try testing.expect(dd.query.position == null);
+    const ee = t.markCommand(.{ .query = .{ .tag = "ee", .terminator = .st } });
+    try testing.expect(ee.query.position == null);
+
+    var t2 = try init(testing.io, alloc, .{
+        .rows = 5,
+        .cols = 20,
+        .max_scrollback_lines = 100,
+    });
+    defer t2.deinit(alloc);
+    var stream2 = t2.vtStream();
+    defer stream2.deinit();
+    stream2.nextSlice("aa\r\nbb\r\ncc\r\ndd\r\nee");
+    stream2.nextSlice("\x1b]7502;S;bb;2;1\x1b\\");
+    stream2.nextSlice("\x1b]7502;S;cc;3;1\x1b\\");
+    stream2.nextSlice("\x1b]7502;S;dd;4;1\x1b\\");
+    stream2.nextSlice("\x1b]7502;S;ee;5;1\x1b\\");
+
+    // Delete two lines at row 2: "cc" and "dd" leave, "ee" moves up two rows.
+    stream2.nextSlice("\x1b[3;1H\x1b[2M");
+    const bb2 = t2.markCommand(.{ .query = .{ .tag = "bb", .terminator = .st } });
+    try testing.expectEqual(@as(i16, 2), bb2.query.position.?.line);
+    const cc2 = t2.markCommand(.{ .query = .{ .tag = "cc", .terminator = .st } });
+    try testing.expect(cc2.query.position == null);
+    const dd2 = t2.markCommand(.{ .query = .{ .tag = "dd", .terminator = .st } });
+    try testing.expect(dd2.query.position == null);
+    const ee2 = t2.markCommand(.{ .query = .{ .tag = "ee", .terminator = .st } });
+    try testing.expectEqual(@as(i16, 3), ee2.query.position.?.line);
 }
 
 test "Terminal: indexed marks set, query and go in the scrollback" {

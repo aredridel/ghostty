@@ -1867,6 +1867,104 @@ pub fn dropMarksInScreenRows(self: *Screen, start: u32, end: u32) void {
     }
 }
 
+/// Drop mark `index` from the mark list and release its tag and tracked pin.
+fn dropMarkAt(self: *Screen, index: usize) void {
+    const m = self.marks.items.items[index];
+    self.pages.untrackPin(m.pin);
+    self.alloc.free(m.tag);
+    _ = self.marks.items.orderedRemove(index);
+}
+
+/// Move mark `index` to active-area row `active_y`, preserving its column.
+/// Returns false when the row has no cell at that column.
+fn moveMarkToActiveRow(self: *Screen, index: usize, active_y: usize) bool {
+    const pin = self.marks.items.items[index].pin;
+    const abs_y = self.pages.activeTopRow() + @as(u32, @intCast(active_y));
+    const moved = self.pages.pin(.{ .screen = .{ .x = pin.x, .y = abs_y } }) orelse
+        return false;
+    pin.* = moved;
+    return true;
+}
+
+/// Move indexed marks with the rows shifted down by a full-width insert-lines
+/// in active rows `[start, bottom]`. Marks pushed past `bottom` are lost.
+pub fn moveMarksForLineInsert(
+    self: *Screen,
+    start: usize,
+    bottom: usize,
+    count: usize,
+) void {
+    if (count == 0 or self.marks.items.items.len == 0) return;
+    var i: usize = 0;
+    while (i < self.marks.items.items.len) {
+        const m = self.marks.items.items[i];
+        if (m.pin.garbage) {
+            self.dropMarkAt(i);
+            continue;
+        }
+        const y = self.pages.activeRowOfPin(m.pin.*) orelse {
+            self.dropMarkAt(i);
+            continue;
+        };
+        if (y < 0) {
+            i += 1;
+            continue;
+        }
+        const old: usize = @intCast(y);
+        if (old < start or old > bottom) {
+            i += 1;
+            continue;
+        }
+        const new = old + count;
+        if (new > bottom or !self.moveMarkToActiveRow(i, new)) {
+            self.dropMarkAt(i);
+            continue;
+        }
+        i += 1;
+    }
+}
+
+/// Move indexed marks with the rows shifted up (or dropped) by a full-width
+/// delete-lines in active rows `[start, bottom]`.
+pub fn moveMarksForLineDelete(
+    self: *Screen,
+    start: usize,
+    bottom: usize,
+    count: usize,
+) void {
+    if (count == 0 or self.marks.items.items.len == 0) return;
+    var i: usize = 0;
+    while (i < self.marks.items.items.len) {
+        const m = self.marks.items.items[i];
+        if (m.pin.garbage) {
+            self.dropMarkAt(i);
+            continue;
+        }
+        const y = self.pages.activeRowOfPin(m.pin.*) orelse {
+            self.dropMarkAt(i);
+            continue;
+        };
+        if (y < 0) {
+            i += 1;
+            continue;
+        }
+        const old: usize = @intCast(y);
+        if (old < start or old > bottom) {
+            i += 1;
+            continue;
+        }
+        if (old < start + count) {
+            self.dropMarkAt(i);
+            continue;
+        }
+        if (!self.moveMarkToActiveRow(i, old - count)) {
+            self.dropMarkAt(i);
+            continue;
+        }
+        i += 1;
+    }
+}
+
 pub fn clearRows(
     self: *Screen,
     tl: point.Point,
