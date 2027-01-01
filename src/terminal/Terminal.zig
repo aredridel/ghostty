@@ -4146,11 +4146,12 @@ pub fn setLogicalPos(self: *Terminal, row_req: i16, col_req: usize) void {
     self.setCursorInLogicalLine(lines[idx], col_req);
 }
 
-/// Handle an OSC 7502 indexed-marks command: set, go, query, interrogate.
+/// Handle an OSC 7502 indexed-marks command: set, go, query, interrogate,
+/// or scroll the viewport to a mark.
 ///
-/// Marks live on the primary screen. On the alternate screen a set or go is
-/// a no-op and a query reports absence; the primary screen's marks stay
-/// intact for when it returns.
+/// Marks live on the primary screen. On the alternate screen a set, go or
+/// scroll is a no-op and a query reports absence; the primary screen's marks
+/// stay intact for when it returns.
 ///
 /// Queries and interrogations produce a reply, which this returns as bytes
 /// for the caller to write to the PTY (`writeMarkReply` in the handler).
@@ -4210,6 +4211,12 @@ pub fn markCommand(self: *Terminal, cmd: osc.Command.IndexedMarks) MarkReply {
                 .found = null,
                 .terminator = q.terminator,
             } };
+        },
+
+        .scroll => |v| {
+            if (!on_primary) return .none;
+            markScroll(screen, v);
+            return .none;
         },
     }
 }
@@ -4294,6 +4301,40 @@ fn markLineIndex(
 
     const raw: i64 = @as(i64, @intCast(top_idx)) + (@as(i64, pr) - 1);
     return @intCast(std.math.clamp(raw, 0, @as(i64, @intCast(bottom_idx))));
+}
+
+/// Scroll the viewport so the mark's logical line sits at the requested
+/// anchor row. Anchors are clamped to the scrollable range; `auto` leaves
+/// the viewport alone while any row of the line is visible.
+fn markScroll(screen: *Screen, s: osc.marks.Scroll) void {
+    const i = screen.marks.find(s.tag) orelse return;
+    const pin = screen.marks.items.items[i].pin;
+    if (pin.garbage) return;
+
+    const here = screen.pages.pointFromPin(.screen, pin.*) orelse return;
+    const line = screen.pages.logicalLineAt(here.coord().y) catch return;
+    const start: usize = @intCast(line.start);
+    const end: usize = @intCast(line.end);
+
+    const bar = screen.pages.scrollbar();
+    const total: usize = @intCast(bar.total);
+    const viewport_top: usize = @intCast(bar.offset);
+    const viewport_len: usize = @intCast(bar.len);
+    if (viewport_len == 0) return;
+    const max_top = total - viewport_len;
+
+    const desired: usize = switch (s.anchor) {
+        .top => start,
+        .bottom => end -| viewport_len,
+        .line => |n| start -| (std.math.clamp(n, 1, viewport_len) - 1),
+        .auto => auto: {
+            const visible = start < viewport_top + viewport_len and end > viewport_top;
+            if (visible) return;
+            if (end <= viewport_top) break :auto start;
+            break :auto end -| viewport_len;
+        },
+    };
+    screen.scroll(.{ .row = @min(desired, max_top) });
 }
 
 /// Move the cursor to a mark, at the mark's own cell or at an explicit
@@ -19570,7 +19611,6 @@ test "Terminal: editLine edits a line in the active area" {
     try testing.expectEqualStrings("hXXello", str);
 }
 
-
 test "Terminal: logical CUP reaches the scrollback with negative rows" {
     const alloc = testing.allocator;
     var t = try init(testing.io, alloc, .{
@@ -19704,6 +19744,96 @@ test "Terminal: indexed marks set, query and go in the scrollback" {
     stream.nextSlice("\x1b]7502;G;two\x1b\\");
     try testing.expectEqual(@as(u32, 1), t.screens.active.cursorScreenRow());
     try testing.expectEqual(@as(size.CellCountInt, 1), t.screens.active.cursor.x);
+}
+
+test "Terminal: scroll to indexed mark anchors its logical line" {
+    const alloc = testing.allocator;
+    var t = try init(testing.io, alloc, .{
+        .rows = 3,
+        .cols = 10,
+        .max_scrollback_lines = 100,
+    });
+    defer t.deinit(alloc);
+
+    var stream = t.vtStream();
+    defer stream.deinit();
+    stream.nextSlice("l0\r\nl1\r\nl2\x1b]7502;S;two\x1b\\\r\nl3\r\nl4\r\nl5\r\nl6\r\nl7\r\nl8\r\nl9\x1b]7502;S;end\x1b\\");
+
+    // Line "two" is row 2 of a 10-row screen with a 3-row viewport.
+    stream.nextSlice("\x1b]7502;V;two;top\x1b\\");
+    try testing.expectEqual(@as(u64, 2), t.screens.active.pages.scrollbar().offset);
+
+    stream.nextSlice("\x1b]7502;V;two;bottom\x1b\\");
+    try testing.expectEqual(@as(u64, 0), t.screens.active.pages.scrollbar().offset);
+
+    stream.nextSlice("\x1b]7502;V;two;2\x1b\\");
+    try testing.expectEqual(@as(u64, 1), t.screens.active.pages.scrollbar().offset);
+
+    // Auto leaves a visible line's viewport alone.
+    stream.nextSlice("\x1b]7502;V;two\x1b\\");
+    try testing.expectEqual(@as(u64, 1), t.screens.active.pages.scrollbar().offset);
+
+    // A line above the viewport goes to the top; one below goes to the bottom.
+    t.scrollViewport(.bottom);
+    stream.nextSlice("\x1b]7502;V;two;auto\x1b\\");
+    try testing.expectEqual(@as(u64, 2), t.screens.active.pages.scrollbar().offset);
+
+    t.scrollViewport(.top);
+    stream.nextSlice("\x1b]7502;V;two;auto\x1b\\");
+    try testing.expectEqual(@as(u64, 0), t.screens.active.pages.scrollbar().offset);
+
+    stream.nextSlice("\x1b]7502;V;end;auto\x1b\\");
+    try testing.expectEqual(@as(u64, 7), t.screens.active.pages.scrollbar().offset);
+
+    // An unknown tag is a no-op.
+    stream.nextSlice("\x1b]7502;V;absent;top\x1b\\");
+    try testing.expectEqual(@as(u64, 7), t.screens.active.pages.scrollbar().offset);
+}
+
+test "Terminal: scroll to indexed mark targets the whole logical line" {
+    const alloc = testing.allocator;
+    var t = try init(testing.io, alloc, .{
+        .rows = 3,
+        .cols = 5,
+        .max_scrollback_lines = 100,
+    });
+    defer t.deinit(alloc);
+
+    var stream = t.vtStream();
+    defer stream.deinit();
+    // "cccccccccc" soft-wraps into rows 2-3, one logical line marked "c".
+    stream.nextSlice("aaaaa\r\nbbbbb\r\ncccccccccc\x1b]7502;S;c\x1b\\\r\nddddd\r\neeeee\r\nfffff\x1b]7502;S;f\x1b\\");
+
+    // Top puts the line's first row at the top.
+    stream.nextSlice("\x1b]7502;V;c;top\x1b\\");
+    try testing.expectEqual(@as(u64, 2), t.screens.active.pages.scrollbar().offset);
+
+    // Bottom puts the line's last row at the bottom (rows 1-3), not the
+    // marked cell's row alone.
+    stream.nextSlice("\x1b]7502;V;c;bottom\x1b\\");
+    try testing.expectEqual(@as(u64, 1), t.screens.active.pages.scrollbar().offset);
+
+    // A line-number anchor puts the line's first row at that viewport row.
+    stream.nextSlice("\x1b]7502;V;c;1\x1b\\");
+    try testing.expectEqual(@as(u64, 2), t.screens.active.pages.scrollbar().offset);
+    stream.nextSlice("\x1b]7502;V;c;2\x1b\\");
+    try testing.expectEqual(@as(u64, 1), t.screens.active.pages.scrollbar().offset);
+    stream.nextSlice("\x1b]7502;V;c;3\x1b\\");
+    try testing.expectEqual(@as(u64, 0), t.screens.active.pages.scrollbar().offset);
+
+    // Auto leaves the viewport alone while any row of the line is visible.
+    t.scrollViewport(.top);
+    stream.nextSlice("\x1b]7502;V;c;auto\x1b\\");
+    try testing.expectEqual(@as(u64, 0), t.screens.active.pages.scrollbar().offset);
+
+    // Above the viewport, auto aligns the line top; below, its bottom.
+    t.scrollViewport(.bottom);
+    stream.nextSlice("\x1b]7502;V;c;auto\x1b\\");
+    try testing.expectEqual(@as(u64, 2), t.screens.active.pages.scrollbar().offset);
+
+    t.scrollViewport(.top);
+    stream.nextSlice("\x1b]7502;V;f;auto\x1b\\");
+    try testing.expectEqual(@as(u64, 4), t.screens.active.pages.scrollbar().offset);
 }
 
 test "Terminal: an indexed mark follows its text when rows are inserted above it" {

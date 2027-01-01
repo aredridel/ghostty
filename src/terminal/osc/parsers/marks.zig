@@ -1,9 +1,9 @@
 //! OSC 7502: Indexed marks.
 //!
 //! A program tags a position in the scrollback with a short string and
-//! later asks where that tag is or moves the cursor to it. The sequence is
-//! `ESC ] 7502 ; <fields> ST`, with positional `;`-separated fields, each
-//! starting with one keyword letter:
+//! later asks where that tag is, moves the cursor to it, or scrolls the
+//! viewport to it. The sequence is `ESC ] 7502 ; <fields> ST`, with
+//! positional `;`-separated fields, each starting with one keyword letter:
 //!
 //! ```
 //! ESC ] 7502 ; S ; prompt ST            set a mark at the cursor
@@ -13,6 +13,9 @@
 //! ESC ] 7502 ; Q ; prompt ST            where is the mark (replies to the PTY)
 //! ESC ] 7502 ; ? ; 1 ST                 the positionally first mark
 //! ESC ] 7502 ; ? ; -1 ST                the positionally last mark
+//! ESC ] 7502 ; V ; prompt ST            scroll the mark's line into view (auto)
+//! ESC ] 7502 ; V ; prompt ; top ST      scroll the mark's line to the top
+//! ESC ] 7502 ; V ; prompt ; 2 ST        scroll the mark's line to viewport row 2
 //! ```
 //!
 //! This parser only splits and validates one sequence. Keeping the marks
@@ -51,6 +54,8 @@ pub const Keyword = enum(u8) {
     Q = 'Q',
     /// interrogate the first or last mark
     interrogate = '?',
+    /// scroll the viewport to a mark
+    V = 'V',
 };
 
 /// A parsed OSC 7502 sequence.
@@ -68,6 +73,9 @@ pub const Command = union(enum) {
 
     /// Ask for the positionally first (`1`) or last (`-1`) mark.
     interrogate: Interrogate,
+
+    /// Scroll the viewport to a mark.
+    scroll: Scroll,
 };
 
 pub const Set = struct {
@@ -96,6 +104,24 @@ pub const Interrogate = struct {
     /// is the last (nearest the newest active row).
     first: bool,
     terminator: Terminator,
+};
+
+pub const Scroll = struct {
+    tag: []const u8,
+    anchor: Anchor = .auto,
+};
+
+/// Where the marked logical line is placed in the viewport.
+pub const Anchor = union(enum) {
+    /// The marked line's first row becomes the viewport's first row.
+    top,
+    /// The marked line's last row becomes the viewport's last row.
+    bottom,
+    /// The marked line's first row becomes this 1-based viewport row.
+    line: usize,
+    /// Leave the viewport alone when any row of the marked line is visible;
+    /// otherwise place the line at the top or bottom edge it lies past.
+    auto,
 };
 
 /// A logical-line address (the `$ H` numbering) and a 1-based display-cell
@@ -146,6 +172,8 @@ const ParseError = error{
     BadNumber,
     /// More fields than the keyword takes.
     TooManyFields,
+    /// An anchor is not `top`, `bottom`, `auto`, or a positive line number.
+    BadAnchor,
 };
 
 fn parseBody(data: []const u8, terminator: Terminator) ParseError!Command {
@@ -161,6 +189,7 @@ fn parseBody(data: []const u8, terminator: Terminator) ParseError!Command {
         'G' => .G,
         'Q' => .Q,
         '?' => .interrogate,
+        'V' => .V,
         else => return error.UnknownKeyword,
     };
 
@@ -224,14 +253,38 @@ fn parseBody(data: []const u8, terminator: Terminator) ParseError!Command {
                 .terminator = terminator,
             } };
         },
+
+        .V => scroll: {
+            const tag = validateTag(it.next() orelse return error.InvalidTag) catch
+                return error.InvalidTag;
+
+            var anchor: Anchor = .auto;
+            if (it.next()) |anchor_str| {
+                anchor = parseAnchor(anchor_str) catch return error.BadAnchor;
+            }
+            if (it.next() != null) return error.TooManyFields;
+
+            break :scroll .{ .scroll = .{ .tag = tag, .anchor = anchor } };
+        },
     };
+}
+
+/// Parse the viewport anchor of a `V` command: `top`, `bottom`, `auto`,
+/// or a positive 1-based viewport row.
+fn parseAnchor(s: []const u8) error{BadAnchor}!Anchor {
+    if (std.mem.eql(u8, s, "top")) return .top;
+    if (std.mem.eql(u8, s, "bottom")) return .bottom;
+    if (std.mem.eql(u8, s, "auto")) return .auto;
+    const n = parseOffset(s) catch return error.BadAnchor;
+    if (n == 0) return error.BadAnchor;
+    return .{ .line = n };
 }
 
 /// Check a tag against the tag rules: 1 to 64 bytes, any byte except a C0
 /// control, DEL, and `;` (which separates the fields). The caller already
 /// split on `;`, so the separator cannot appear here, but the check is kept
 /// so this function is the one place the rule lives.
-fn validateTag(tag: []const u8) error{ InvalidTag }![]const u8 {
+fn validateTag(tag: []const u8) error{InvalidTag}![]const u8 {
     if (tag.len == 0 or tag.len > max_tag_bytes) return error.InvalidTag;
     for (tag) |c| {
         if (c < 0x20 or c == 0x7f or c == ';') return error.InvalidTag;
@@ -355,6 +408,35 @@ test "OSC 7502: interrogate first and last" {
     }
 }
 
+test "OSC 7502: scroll anchor defaults to auto" {
+    const testing = std.testing;
+    var p: Parser = .init(null);
+
+    const input = "7502;V;prompt";
+    for (input) |ch| p.next(ch);
+
+    const cmd = p.end(null).?.*;
+    try testing.expect(cmd == .indexed_marks);
+    try testing.expectEqualStrings("prompt", cmd.indexed_marks.scroll.tag);
+    try testing.expect(cmd.indexed_marks.scroll.anchor == .auto);
+}
+
+test "OSC 7502: scroll anchor forms" {
+    const testing = std.testing;
+    const cases = [_]struct { input: []const u8, anchor: Anchor }{
+        .{ .input = "7502;V;prompt;top", .anchor = .top },
+        .{ .input = "7502;V;prompt;bottom", .anchor = .bottom },
+        .{ .input = "7502;V;prompt;auto", .anchor = .auto },
+        .{ .input = "7502;V;prompt;2", .anchor = .{ .line = 2 } },
+    };
+    for (cases) |case| {
+        var p: Parser = .init(null);
+        for (case.input) |ch| p.next(ch);
+        const cmd = p.end(null).?.*;
+        try testing.expectEqualDeep(case.anchor, cmd.indexed_marks.scroll.anchor);
+    }
+}
+
 test "OSC 7502: malformed bodies are ignored" {
     const testing = std.testing;
     const cases = [_][]const u8{
@@ -370,6 +452,12 @@ test "OSC 7502: malformed bodies are ignored" {
         "7502;?;2",
         "7502;?;0",
         "7502;Q;tag;extra",
+        "7502;V",
+        "7502;V;",
+        "7502;V;tag;middle",
+        "7502;V;tag;0",
+        "7502;V;tag;-1",
+        "7502;V;tag;1;2",
         // A tag over 64 bytes.
         "7502;S;xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx",
         // A C0 control in a tag.

@@ -1005,9 +1005,9 @@ pub const Handler = struct {
         func(self, report);
     }
 
-    /// OSC 7502 indexed marks: set, go, query, interrogate. Sets and gos
-    /// change terminal state; queries and interrogations write their reply
-    /// to the PTY.
+    /// OSC 7502 indexed marks: set, go, query, interrogate, scroll. Sets,
+    /// gos and scrolls change terminal state; queries and interrogations
+    /// write their reply to the PTY.
     fn indexedMarks(self: *Handler, cmd: osc.Command.IndexedMarks) void {
         const reply_res = self.terminal.markCommand(cmd);
         switch (reply_res) {
