@@ -19997,6 +19997,32 @@ test "Terminal: delete the last row of a page with a tracked pin on it" {
     }
 }
 
+test "Terminal: delete logical lines past the screen bottom with scrollback" {
+    const alloc = testing.allocator;
+    var t = try init(testing.io, alloc, .{
+        .rows = 5,
+        .cols = 20,
+        .max_scrollback_lines = 100,
+    });
+    defer t.deinit(alloc);
+
+    var stream = t.vtStream();
+    defer stream.deinit();
+    for (0..30) |i| {
+        var buf: [32]u8 = undefined;
+        const line = std.fmt.bufPrint(&buf, "line {d}", .{i}) catch unreachable;
+        stream.nextSlice(line);
+        stream.nextSlice("\r\n");
+    }
+
+    // Deleting more lines than remain below the cursor walks the tracked
+    // cursor pin to the bottom row while scrollback still keeps the screen
+    // full; the pin must clamp to the new bottom row instead of going past
+    // the page.
+    stream.nextSlice("\x1b[>3;1$H\x1b[>54$M");
+    t.screens.active.assertIntegrity();
+}
+
 test "Terminal: deleting several logical lines from a scrollback cursor" {
     const alloc = testing.allocator;
     var t = try init(testing.io, alloc, .{

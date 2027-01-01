@@ -6087,10 +6087,26 @@ pub fn deleteRow(
     self.invalidateNodeLayout(node);
 
     // A tracked pin below the deleted row follows its row up. A pin on the
-    // deleted row stays where it is, which now holds the row that moved up.
+    // deleted row stays where it is when a row from this page moved up into
+    // the slot; at the end of the page that row comes from the next page,
+    // and at the screen's bottom row there is none, so it clamps to the new
+    // bottom row.
+    const last_deleted = y + 1 == n;
+    const next_node = node.next;
     for (self.tracked_pins.keys()) |p| {
-        if (p.node != node or p.y <= y) continue;
-        p.y -= 1;
+        if (p.node != node) continue;
+        if (p.y > y) {
+            p.y -= 1;
+            continue;
+        }
+        if (p.y != y or !last_deleted) continue;
+        if (next_node) |next| {
+            p.node = next;
+            p.y = 0;
+            p.x = @min(p.x, next.cols() - 1);
+        } else if (n > 1) {
+            p.y = @intCast(n - 2);
+        }
     }
 
     if (self.viewport == .pin) self.viewport_pin_row_offset = null;
@@ -21923,6 +21939,31 @@ test "PageList deleteRow keeps a scrolled-back viewport offset true" {
     // Deleting that row again brings it back.
     try s.deleteRow(.{ .screen = .{ .y = 0 } });
     try testing.expectEqual(@as(usize, pin_y), s.scrollbar().offset);
+}
+
+test "PageList deleteRow keeps a tracked pin valid on the bottom row with scrollback" {
+    const testing = std.testing;
+    const alloc = testing.allocator;
+
+    var s = try init(alloc, .{ .cols = 10, .rows = 3 });
+    defer s.deinit();
+    for (0..5) |_| _ = try s.grow();
+    testMarkRows(&s);
+
+    const total = s.total_rows;
+    const tracked = try s.trackPin(s.pin(.{ .screen = .{ .y = @intCast(total - 1) } }).?);
+    defer s.untrackPin(tracked);
+
+    try s.deleteRow(.{ .screen = .{ .y = @intCast(total - 1) } });
+
+    // The screen keeps its height because scrollback remains, and the pin
+    // clamps to the new bottom row rather than sitting past the page.
+    try testing.expectEqual(total - 1, s.total_rows);
+    try testing.expect(tracked.y < tracked.node.rows());
+    try testing.expectEqual(
+        @as(u21, @intCast(0xE000 + total - 2)),
+        tracked.rowAndCell().cell.content.codepoint.data,
+    );
 }
 
 test "PageList deleteRow keeps a tracked pin on the deleted row inside the page" {
