@@ -16634,6 +16634,7 @@ test "PageList resize less rows and cols cursor near top pushed to scrollback" {
                 .content_tag = .codepoint,
                 .content = .{ .codepoint = .{ .data = @intCast('A' + (x % 26)) } },
             };
+            rac.row.content_cols = @intCast(cells.len);
         }
     }
 
@@ -16856,6 +16857,7 @@ test "PageList resize reflow more cols no wrapped rows" {
                 .content_tag = .codepoint,
                 .content = .{ .codepoint = .{ .data = 'A' } },
             };
+            rac.row.content_cols = @max(rac.row.content_cols, @as(u16, @intCast(x + 1)));
         }
     }
 
@@ -16896,6 +16898,7 @@ test "PageList resize reflow more cols wrapped rows" {
                 .content_tag = .codepoint,
                 .content = .{ .codepoint = .{ .data = 'A' } },
             };
+            rac.row.content_cols = @max(rac.row.content_cols, @as(u16, @intCast(x + 1)));
         }
     }
 
@@ -16941,6 +16944,7 @@ test "PageList resize reflow word wrap remaps tracked pins" {
             .content_tag = .codepoint,
             .content = .{ .codepoint = .{ .data = ch } },
         };
+        rac.row.content_cols = @max(rac.row.content_cols, @as(u16, @intCast(x + 1)));
     }
 
     // Track a pin on the second 'y' (source col 4). When word wrap moves
@@ -16983,6 +16987,7 @@ test "PageList resize reflow word wrap boundary at last column" {
             .content_tag = .codepoint,
             .content = .{ .codepoint = .{ .data = ch } },
         };
+        rac.row.content_cols = @max(rac.row.content_cols, @as(u16, @intCast(x + 1)));
     }
 
     // Narrow to 3 cols with word wrap. The dest row fills with "ab " — the
@@ -17158,6 +17163,7 @@ test "PageList resize reflow more cols wrap across page boundary" {
                 .content_tag = .codepoint,
                 .content = .{ .codepoint = .{ .data = @intCast(x) } },
             };
+            rac.row.content_cols = @max(rac.row.content_cols, @as(u16, @intCast(x + 1)));
         }
     }
     {
@@ -17173,6 +17179,7 @@ test "PageList resize reflow more cols wrap across page boundary" {
                 .content_tag = .codepoint,
                 .content = .{ .codepoint = .{ .data = @intCast(x) } },
             };
+            rac.row.content_cols = @max(rac.row.content_cols, @as(u16, @intCast(x + 1)));
         }
     }
 
@@ -17289,6 +17296,7 @@ test "PageList resize reflow more cols wrap across page boundary cursor in secon
                 .content_tag = .codepoint,
                 .content = .{ .codepoint = .{ .data = @intCast(x) } },
             };
+            rac.row.content_cols = @max(rac.row.content_cols, @as(u16, @intCast(x + 1)));
         }
     }
     {
@@ -17304,6 +17312,7 @@ test "PageList resize reflow more cols wrap across page boundary cursor in secon
                 .content_tag = .codepoint,
                 .content = .{ .codepoint = .{ .data = @intCast(x) } },
             };
+            rac.row.content_cols = @max(rac.row.content_cols, @as(u16, @intCast(x + 1)));
         }
     }
 
@@ -17375,6 +17384,7 @@ test "PageList resize reflow less cols wrap across page boundary cursor in secon
                 .content_tag = .codepoint,
                 .content = .{ .codepoint = .{ .data = @intCast(x) } },
             };
+            rac.row.content_cols = @max(rac.row.content_cols, @as(u16, @intCast(x + 1)));
         }
     }
     {
@@ -17390,6 +17400,7 @@ test "PageList resize reflow less cols wrap across page boundary cursor in secon
                 .content_tag = .codepoint,
                 .content = .{ .codepoint = .{ .data = @intCast(x) } },
             };
+            rac.row.content_cols = @max(rac.row.content_cols, @as(u16, @intCast(x + 1)));
         }
     }
 
@@ -17537,6 +17548,7 @@ test "PageList resize reflow more cols cursor in wrapped row" {
                 .content_tag = .codepoint,
                 .content = .{ .codepoint = .{ .data = @intCast(x) } },
             };
+            rac.row.content_cols = @max(rac.row.content_cols, @as(u16, @intCast(x + 1)));
         }
     }
     {
@@ -17550,6 +17562,7 @@ test "PageList resize reflow more cols cursor in wrapped row" {
                 .content_tag = .codepoint,
                 .content = .{ .codepoint = .{ .data = @intCast(x) } },
             };
+            rac.row.content_cols = @max(rac.row.content_cols, @as(u16, @intCast(x + 1)));
         }
     }
 
@@ -17639,6 +17652,7 @@ test "PageList resize reflow more cols cursor in wrapped row that isn't unwrappe
                 .content_tag = .codepoint,
                 .content = .{ .codepoint = .{ .data = @intCast(x) } },
             };
+            rac.row.content_cols = @max(rac.row.content_cols, @as(u16, @intCast(x + 1)));
         }
     }
     {
@@ -17653,6 +17667,7 @@ test "PageList resize reflow more cols cursor in wrapped row that isn't unwrappe
                 .content_tag = .codepoint,
                 .content = .{ .codepoint = .{ .data = @intCast(x) } },
             };
+            rac.row.content_cols = @max(rac.row.content_cols, @as(u16, @intCast(x + 1)));
         }
     }
     {
@@ -17666,6 +17681,7 @@ test "PageList resize reflow more cols cursor in wrapped row that isn't unwrappe
                 .content_tag = .codepoint,
                 .content = .{ .codepoint = .{ .data = @intCast(x) } },
             };
+            rac.row.content_cols = @max(rac.row.content_cols, @as(u16, @intCast(x + 1)));
         }
     }
 
@@ -17875,6 +17891,7 @@ test "PageList resize reflow hyperlink dupe string alloc chunk rounding" {
             .content_tag = .codepoint,
             .content = .{ .codepoint = .{ .data = 'A' } },
         };
+        rac.row.content_cols = @max(rac.row.content_cols, @as(u16, @intCast(page.size.cols - 1 + 1)));
         try page.setHyperlink(rac.row, rac.cell, id);
 
         // Sanity check the chunk math: the remaining 64 bytes fit as a
@@ -17905,6 +17922,7 @@ test "PageList resize reflow hyperlink dupe string alloc chunk rounding" {
             .content_tag = .codepoint,
             .content = .{ .codepoint = .{ .data = 'B' } },
         };
+        rac.row.content_cols = @max(rac.row.content_cols, @as(u16, @intCast(0 + 1)));
         try page.setHyperlink(rac.row, rac.cell, id);
     }
 
@@ -18136,6 +18154,7 @@ test "PageList resize reflow more cols unwrap wide spacer head" {
                 .content_tag = .codepoint,
                 .content = .{ .codepoint = .{ .data = 'x' } },
             };
+            rac.row.content_cols = @max(rac.row.content_cols, @as(u16, @intCast(0 + 1)));
         }
         {
             const rac = page.getRowAndCell(1, 0);
@@ -18144,6 +18163,7 @@ test "PageList resize reflow more cols unwrap wide spacer head" {
                 .content = .{ .codepoint = .{ .data = 0 } },
                 .wide = .spacer_head,
             };
+            rac.row.content_cols = @max(rac.row.content_cols, @as(u16, @intCast(1 + 1)));
         }
         {
             const rac = page.getRowAndCell(0, 1);
@@ -18153,6 +18173,7 @@ test "PageList resize reflow more cols unwrap wide spacer head" {
                 .content = .{ .codepoint = .{ .data = '😀' } },
                 .wide = .wide,
             };
+            rac.row.content_cols = @max(rac.row.content_cols, @as(u16, @intCast(0 + 1)));
         }
         {
             const rac = page.getRowAndCell(1, 1);
@@ -18161,6 +18182,7 @@ test "PageList resize reflow more cols unwrap wide spacer head" {
                 .content = .{ .codepoint = .{ .data = 0 } },
                 .wide = .spacer_tail,
             };
+            rac.row.content_cols = @max(rac.row.content_cols, @as(u16, @intCast(1 + 1)));
         }
     }
 
@@ -18209,6 +18231,7 @@ test "PageList resize reflow more cols unwrap wide spacer head across two rows" 
                 .content_tag = .codepoint,
                 .content = .{ .codepoint = .{ .data = 'x' } },
             };
+            rac.row.content_cols = @max(rac.row.content_cols, @as(u16, @intCast(0 + 1)));
         }
         {
             const rac = page.getRowAndCell(1, 0);
@@ -18216,6 +18239,7 @@ test "PageList resize reflow more cols unwrap wide spacer head across two rows" 
                 .content_tag = .codepoint,
                 .content = .{ .codepoint = .{ .data = 'x' } },
             };
+            rac.row.content_cols = @max(rac.row.content_cols, @as(u16, @intCast(1 + 1)));
         }
         {
             const rac = page.getRowAndCell(0, 1);
@@ -18225,6 +18249,7 @@ test "PageList resize reflow more cols unwrap wide spacer head across two rows" 
                 .content_tag = .codepoint,
                 .content = .{ .codepoint = .{ .data = 'x' } },
             };
+            rac.row.content_cols = @max(rac.row.content_cols, @as(u16, @intCast(0 + 1)));
         }
         {
             const rac = page.getRowAndCell(1, 1);
@@ -18233,6 +18258,7 @@ test "PageList resize reflow more cols unwrap wide spacer head across two rows" 
                 .content = .{ .codepoint = .{ .data = 0 } },
                 .wide = .spacer_head,
             };
+            rac.row.content_cols = @max(rac.row.content_cols, @as(u16, @intCast(1 + 1)));
         }
         {
             const rac = page.getRowAndCell(0, 2);
@@ -18242,6 +18268,7 @@ test "PageList resize reflow more cols unwrap wide spacer head across two rows" 
                 .content = .{ .codepoint = .{ .data = '😀' } },
                 .wide = .wide,
             };
+            rac.row.content_cols = @max(rac.row.content_cols, @as(u16, @intCast(0 + 1)));
         }
         {
             const rac = page.getRowAndCell(1, 2);
@@ -18250,6 +18277,7 @@ test "PageList resize reflow more cols unwrap wide spacer head across two rows" 
                 .content = .{ .codepoint = .{ .data = 0 } },
                 .wide = .spacer_tail,
             };
+            rac.row.content_cols = @max(rac.row.content_cols, @as(u16, @intCast(1 + 1)));
         }
     }
 
@@ -18313,6 +18341,7 @@ test "PageList resize reflow more cols unwrap still requires wide spacer head" {
                 .content_tag = .codepoint,
                 .content = .{ .codepoint = .{ .data = 'x' } },
             };
+            rac.row.content_cols = @max(rac.row.content_cols, @as(u16, @intCast(0 + 1)));
         }
         {
             const rac = page.getRowAndCell(1, 0);
@@ -18320,6 +18349,7 @@ test "PageList resize reflow more cols unwrap still requires wide spacer head" {
                 .content_tag = .codepoint,
                 .content = .{ .codepoint = .{ .data = 'x' } },
             };
+            rac.row.content_cols = @max(rac.row.content_cols, @as(u16, @intCast(1 + 1)));
         }
         {
             const rac = page.getRowAndCell(0, 1);
@@ -18329,6 +18359,7 @@ test "PageList resize reflow more cols unwrap still requires wide spacer head" {
                 .content = .{ .codepoint = .{ .data = '😀' } },
                 .wide = .wide,
             };
+            rac.row.content_cols = @max(rac.row.content_cols, @as(u16, @intCast(0 + 1)));
         }
         {
             const rac = page.getRowAndCell(1, 1);
@@ -18337,6 +18368,7 @@ test "PageList resize reflow more cols unwrap still requires wide spacer head" {
                 .content = .{ .codepoint = .{ .data = 0 } },
                 .wide = .spacer_tail,
             };
+            rac.row.content_cols = @max(rac.row.content_cols, @as(u16, @intCast(1 + 1)));
         }
     }
 
@@ -18396,6 +18428,7 @@ test "PageList resize reflow less cols no reflow preserves semantic prompt" {
                 .content_tag = .codepoint,
                 .content = .{ .codepoint = .{ .data = @intCast(x) } },
             };
+            rac.row.content_cols = @max(rac.row.content_cols, @as(u16, @intCast(x + 1)));
         }
     }
 
@@ -18489,6 +18522,7 @@ test "PageList resize reflow less cols no wrapped rows" {
                 .content_tag = .codepoint,
                 .content = .{ .codepoint = .{ .data = @intCast(x) } },
             };
+            rac.row.content_cols = @max(rac.row.content_cols, @as(u16, @intCast(x + 1)));
         }
     }
 
@@ -18525,6 +18559,7 @@ test "PageList resize reflow less cols wrapped rows" {
                 .content_tag = .codepoint,
                 .content = .{ .codepoint = .{ .data = @intCast(x) } },
             };
+            rac.row.content_cols = @max(rac.row.content_cols, @as(u16, @intCast(x + 1)));
         }
     }
 
@@ -18595,6 +18630,7 @@ test "PageList resize reflow less cols wrapped rows with graphemes" {
                     .content_tag = .codepoint,
                     .content = .{ .codepoint = .{ .data = @intCast(x) } },
                 };
+                rac.row.content_cols = @max(rac.row.content_cols, @as(u16, @intCast(x + 1)));
             }
 
             const rac = page.getRowAndCell(2, y);
@@ -18680,6 +18716,7 @@ test "PageList resize reflow less cols cursor in wrapped row" {
                 .content_tag = .codepoint,
                 .content = .{ .codepoint = .{ .data = @intCast(x) } },
             };
+            rac.row.content_cols = @max(rac.row.content_cols, @as(u16, @intCast(x + 1)));
         }
     }
 
@@ -18716,6 +18753,7 @@ test "PageList resize reflow less cols wraps spacer head" {
                 .content_tag = .codepoint,
                 .content = .{ .codepoint = .{ .data = 'x' } },
             };
+            rac.row.content_cols = @max(rac.row.content_cols, @as(u16, @intCast(0 + 1)));
         }
         {
             const rac = page.getRowAndCell(1, 0);
@@ -18723,6 +18761,7 @@ test "PageList resize reflow less cols wraps spacer head" {
                 .content_tag = .codepoint,
                 .content = .{ .codepoint = .{ .data = 'x' } },
             };
+            rac.row.content_cols = @max(rac.row.content_cols, @as(u16, @intCast(1 + 1)));
         }
         {
             const rac = page.getRowAndCell(2, 0);
@@ -18730,6 +18769,7 @@ test "PageList resize reflow less cols wraps spacer head" {
                 .content_tag = .codepoint,
                 .content = .{ .codepoint = .{ .data = 'x' } },
             };
+            rac.row.content_cols = @max(rac.row.content_cols, @as(u16, @intCast(2 + 1)));
         }
         {
             const rac = page.getRowAndCell(3, 0);
@@ -18738,6 +18778,7 @@ test "PageList resize reflow less cols wraps spacer head" {
                 .content = .{ .codepoint = .{ .data = 0 } },
                 .wide = .spacer_head,
             };
+            rac.row.content_cols = @max(rac.row.content_cols, @as(u16, @intCast(3 + 1)));
         }
         {
             const rac = page.getRowAndCell(0, 1);
@@ -18747,6 +18788,7 @@ test "PageList resize reflow less cols wraps spacer head" {
                 .content = .{ .codepoint = .{ .data = '😀' } },
                 .wide = .wide,
             };
+            rac.row.content_cols = @max(rac.row.content_cols, @as(u16, @intCast(0 + 1)));
         }
         {
             const rac = page.getRowAndCell(1, 1);
@@ -18755,6 +18797,7 @@ test "PageList resize reflow less cols wraps spacer head" {
                 .content = .{ .codepoint = .{ .data = 0 } },
                 .wide = .spacer_tail,
             };
+            rac.row.content_cols = @max(rac.row.content_cols, @as(u16, @intCast(1 + 1)));
         }
     }
 
@@ -18810,6 +18853,7 @@ test "PageList resize reflow less cols cursor goes to scrollback" {
                 .content_tag = .codepoint,
                 .content = .{ .codepoint = .{ .data = @intCast(x) } },
             };
+            rac.row.content_cols = @max(rac.row.content_cols, @as(u16, @intCast(x + 1)));
         }
     }
 
@@ -18957,6 +19001,7 @@ test "PageList resize reflow pin in blank cells after line break" {
                 .content_tag = .codepoint,
                 .content = .{ .codepoint = .{ .data = cp } },
             };
+            page.getRow(0).content_cols = @max(page.getRow(0).content_cols, @as(u16, @intCast(x + 1)));
         }
         const rac = page.getRowAndCell(0, 1);
         rac.row.wrap_continuation = case.wrap;
@@ -18964,6 +19009,7 @@ test "PageList resize reflow pin in blank cells after line break" {
             .content_tag = .codepoint,
             .content = .{ .codepoint = .{ .data = 'g' } },
         };
+        rac.row.content_cols = @max(rac.row.content_cols, @as(u16, @intCast(0 + 1)));
 
         const p = try s.trackPin(s.pin(.{ .active = .{
             .x = case.pin_x,
@@ -19029,6 +19075,7 @@ test "PageList resize reflow less cols blank lines" {
                 .content_tag = .codepoint,
                 .content = .{ .codepoint = .{ .data = @intCast(x) } },
             };
+            rac.row.content_cols = @max(rac.row.content_cols, @as(u16, @intCast(x + 1)));
         }
     }
 
@@ -19072,6 +19119,7 @@ test "PageList resize reflow less cols blank lines between" {
                 .content_tag = .codepoint,
                 .content = .{ .codepoint = .{ .data = @intCast(x) } },
             };
+            rac.row.content_cols = @max(rac.row.content_cols, @as(u16, @intCast(x + 1)));
         }
     }
     {
@@ -19081,6 +19129,7 @@ test "PageList resize reflow less cols blank lines between" {
                 .content_tag = .codepoint,
                 .content = .{ .codepoint = .{ .data = @intCast(x) } },
             };
+            rac.row.content_cols = @max(rac.row.content_cols, @as(u16, @intCast(x + 1)));
         }
     }
 
@@ -19127,6 +19176,7 @@ test "PageList resize reflow less cols blank lines between no scrollback" {
             .content_tag = .codepoint,
             .content = .{ .codepoint = .{ .data = 'A' } },
         };
+        rac.row.content_cols = @max(rac.row.content_cols, @as(u16, @intCast(0 + 1)));
     }
     {
         const rac = page.getRowAndCell(0, 2);
@@ -19134,6 +19184,7 @@ test "PageList resize reflow less cols blank lines between no scrollback" {
             .content_tag = .codepoint,
             .content = .{ .codepoint = .{ .data = 'C' } },
         };
+        rac.row.content_cols = @max(rac.row.content_cols, @as(u16, @intCast(0 + 1)));
     }
 
     // Resize
@@ -19273,6 +19324,7 @@ test "PageList resize reflow less cols copy style" {
                 .content = .{ .codepoint = .{ .data = @intCast(x) } },
                 .style_id = style_id,
             };
+            rac.row.content_cols = @max(rac.row.content_cols, @as(u16, @intCast(x + 1)));
             page.styles.use(page.memory, style_id);
         }
 
@@ -19367,6 +19419,7 @@ test "PageList resize reflow less cols to wrap a wide char" {
                 .content_tag = .codepoint,
                 .content = .{ .codepoint = .{ .data = 'x' } },
             };
+            rac.row.content_cols = @max(rac.row.content_cols, @as(u16, @intCast(0 + 1)));
         }
         {
             const rac = page.getRowAndCell(1, 0);
@@ -19375,6 +19428,7 @@ test "PageList resize reflow less cols to wrap a wide char" {
                 .content = .{ .codepoint = .{ .data = '😀' } },
                 .wide = .wide,
             };
+            rac.row.content_cols = @max(rac.row.content_cols, @as(u16, @intCast(1 + 1)));
         }
         {
             const rac = page.getRowAndCell(2, 0);
@@ -19383,6 +19437,7 @@ test "PageList resize reflow less cols to wrap a wide char" {
                 .content = .{ .codepoint = .{ .data = 0 } },
                 .wide = .spacer_tail,
             };
+            rac.row.content_cols = @max(rac.row.content_cols, @as(u16, @intCast(2 + 1)));
         }
     }
 
@@ -19439,6 +19494,7 @@ test "PageList resize reflow less cols wide char bulk run" {
                     .content = .{ .codepoint = .{ .data = @intCast(0x4E00 + i) } },
                     .wide = .wide,
                 };
+                rac.row.content_cols = @max(rac.row.content_cols, @as(u16, @intCast(i * 2 + 1)));
             }
             {
                 const rac = page.getRowAndCell(i * 2 + 1, 0);
@@ -19447,6 +19503,7 @@ test "PageList resize reflow less cols wide char bulk run" {
                     .content = .{ .codepoint = .{ .data = 0 } },
                     .wide = .spacer_tail,
                 };
+                rac.row.content_cols = @max(rac.row.content_cols, @as(u16, @intCast(i * 2 + 1 + 1)));
             }
         }
     }
@@ -19510,6 +19567,7 @@ test "PageList resize reflow less cols wide char bulk run odd cols spacer head" 
                     .content = .{ .codepoint = .{ .data = @intCast(0x4E00 + i) } },
                     .wide = .wide,
                 };
+                rac.row.content_cols = @max(rac.row.content_cols, @as(u16, @intCast(i * 2 + 1)));
             }
             {
                 const rac = page.getRowAndCell(i * 2 + 1, 0);
@@ -19518,6 +19576,7 @@ test "PageList resize reflow less cols wide char bulk run odd cols spacer head" 
                     .content = .{ .codepoint = .{ .data = 0 } },
                     .wide = .spacer_tail,
                 };
+                rac.row.content_cols = @max(rac.row.content_cols, @as(u16, @intCast(i * 2 + 1 + 1)));
             }
         }
     }
@@ -19596,6 +19655,7 @@ test "PageList resize reflow less cols wide char bulk run mixed narrow round tri
                 .content = .{ .codepoint = .{ .data = c.cp } },
                 .wide = c.wide,
             };
+            rac.row.content_cols = @max(rac.row.content_cols, @as(u16, @intCast(x + 1)));
         }
     }
 
@@ -19665,6 +19725,7 @@ test "PageList resize reflow less cols wide char bulk run styled" {
                     .wide = .wide,
                     .style_id = style_id,
                 };
+                rac.row.content_cols = @max(rac.row.content_cols, @as(u16, @intCast(i * 2 + 1)));
                 page.styles.use(page.memory, style_id);
             }
             {
@@ -19675,6 +19736,7 @@ test "PageList resize reflow less cols wide char bulk run styled" {
                     .wide = .spacer_tail,
                     .style_id = style_id,
                 };
+                rac.row.content_cols = @max(rac.row.content_cols, @as(u16, @intCast(i * 2 + 1 + 1)));
                 page.styles.use(page.memory, style_id);
             }
         }
@@ -19735,6 +19797,7 @@ test "PageList resize reflow less cols wide char bulk run degenerate spacer tail
                 .wide = .wide,
                 .style_id = style_id,
             };
+            rac.row.content_cols = @max(rac.row.content_cols, @as(u16, @intCast(0 + 1)));
         }
         {
             const rac = page.getRowAndCell(1, 0);
@@ -19743,6 +19806,7 @@ test "PageList resize reflow less cols wide char bulk run degenerate spacer tail
                 .content = .{ .codepoint = .{ .data = 0 } },
                 .wide = .spacer_tail,
             };
+            rac.row.content_cols = @max(rac.row.content_cols, @as(u16, @intCast(1 + 1)));
         }
         {
             const rac = page.getRowAndCell(2, 0);
@@ -19750,6 +19814,7 @@ test "PageList resize reflow less cols wide char bulk run degenerate spacer tail
                 .content_tag = .codepoint,
                 .content = .{ .codepoint = .{ .data = 'x' } },
             };
+            rac.row.content_cols = @max(rac.row.content_cols, @as(u16, @intCast(2 + 1)));
         }
     }
 
@@ -19805,6 +19870,7 @@ test "PageList resize reflow less cols to wrap a multi-codepoint grapheme with a
                 .content = .{ .codepoint = .{ .data = 0x1F468 } }, // First codepoint of the grapheme
                 .wide = .wide,
             };
+            rac.row.content_cols = @max(rac.row.content_cols, @as(u16, @intCast(0 + 1)));
             try page.setGraphemes(rac.row, rac.cell, &.{
                 0x200D, 0x1F468,
                 0x200D, 0x1F466,
@@ -19818,6 +19884,7 @@ test "PageList resize reflow less cols to wrap a multi-codepoint grapheme with a
                 .content = .{ .codepoint = .{ .data = 0 } },
                 .wide = .spacer_tail,
             };
+            rac.row.content_cols = @max(rac.row.content_cols, @as(u16, @intCast(1 + 1)));
         }
         // Second family emoji at (2, 0)
         {
@@ -19827,6 +19894,7 @@ test "PageList resize reflow less cols to wrap a multi-codepoint grapheme with a
                 .content = .{ .codepoint = .{ .data = 0x1F468 } }, // First codepoint of the grapheme
                 .wide = .wide,
             };
+            rac.row.content_cols = @max(rac.row.content_cols, @as(u16, @intCast(2 + 1)));
             try page.setGraphemes(rac.row, rac.cell, &.{
                 0x200D, 0x1F468,
                 0x200D, 0x1F466,
@@ -19840,6 +19908,7 @@ test "PageList resize reflow less cols to wrap a multi-codepoint grapheme with a
                 .content = .{ .codepoint = .{ .data = 0 } },
                 .wide = .spacer_tail,
             };
+            rac.row.content_cols = @max(rac.row.content_cols, @as(u16, @intCast(3 + 1)));
         }
     }
 
@@ -19922,6 +19991,7 @@ test "PageList resize reflow less cols copy kitty placeholder" {
                 .content_tag = .codepoint,
                 .content = .{ .codepoint = .{ .data = kitty.graphics.unicode.placeholder } },
             };
+            rac.row.content_cols = @max(rac.row.content_cols, @as(u16, @intCast(x + 1)));
         }
     }
 
@@ -20006,6 +20076,7 @@ test "PageList resize reflow wrap moves kitty placeholder" {
                 .content_tag = .codepoint,
                 .content = .{ .codepoint = .{ .data = kitty.graphics.unicode.placeholder } },
             };
+            rac.row.content_cols = @max(rac.row.content_cols, @as(u16, @intCast(x + 1)));
         }
     }
 
