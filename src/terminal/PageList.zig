@@ -21854,6 +21854,25 @@ test "PageList deleteRow keeps a scrolled-back viewport offset true" {
     try testing.expectEqual(@as(usize, pin_y), s.scrollbar().offset);
 }
 
+test "PageList deleteRow keeps a tracked pin on the deleted row inside the page" {
+    const testing = std.testing;
+    const alloc = testing.allocator;
+
+    var s = try init(alloc, .{ .cols = 10, .rows = 5 });
+    defer s.deinit();
+    testMarkRows(&s);
+
+    // The last row of the only page: a pin on it sits at the page's last slot.
+    const last_y = s.pages.last.?.rows() - 1;
+    const on_last = try s.trackPin(s.pin(.{ .screen = .{ .y = last_y } }).?);
+    defer s.untrackPin(on_last);
+
+    try s.deleteRow(.{ .screen = .{ .y = last_y } });
+
+    // The pin must still name a row that exists.
+    try testing.expect(on_last.y < s.pages.last.?.rows());
+}
+
 /// Mark rows joined by soft wrap in sequence: every `marks[i]` is row i's
 /// wrap flag (true: the next row continues this line).
 fn testSetWraps(s: *PageList, marks: []const bool) void {

@@ -4072,6 +4072,10 @@ pub fn deleteLogicalLines(self: *Terminal, count_req: usize) void {
     const count = @max(count_req, 1);
     var i: usize = 0;
     while (i < count) : (i += 1) {
+        // Each delete moves the cursor's tracked pin (or shifts the rows
+        // below it up), so the cached row is stale from the last iteration.
+        // Reload it before asking which line the cursor is on now.
+        screen.cursorReload();
         const line = screen.pages.logicalLineAt(screen.cursorScreenRow()) catch break;
         // A mark on a deleted line is lost: the line left the terminal.
         screen.dropMarksInScreenRows(line.start, line.end);
@@ -19804,4 +19808,94 @@ test "Terminal: interrogate reports the first and last mark" {
 
     const last = t.markCommand(.{ .interrogate = .{ .first = false, .terminator = .st } });
     try testing.expectEqualStrings("last", last.interrogate.found.?.tag);
+}
+
+test "Terminal: delete the line the cursor and a mark are on (scrollback)" {
+    const alloc = testing.allocator;
+    var t = try init(testing.io, alloc, .{
+        .rows = 5,
+        .cols = 20,
+        .max_scrollback_lines = 100,
+    });
+    defer t.deinit(alloc);
+
+    var stream = t.vtStream();
+    defer stream.deinit();
+
+    // Fill well past the screen so there is scrollback.
+    for (0..20) |i| {
+        var buf: [32]u8 = undefined;
+        const line = std.fmt.bufPrint(&buf, "line {d}", .{i}) catch unreachable;
+        stream.nextSlice(line);
+        stream.nextSlice("\r\n");
+    }
+
+    // Mark the second-to-last line, put the cursor there, then delete the
+    // logical line under it — what an editor does to rewrite a line in place.
+    stream.nextSlice("\x1b]7502;S;target;0;1\x1b\\");
+    stream.nextSlice("\x1b]7502;G;target\x1b\\");
+    stream.nextSlice("\x1b[>1$M");
+
+    // The mark's line is gone; the query must answer absent, not crash.
+    const reply = t.markCommand(.{ .query = .{ .tag = "target", .terminator = .st } });
+    try testing.expect(reply == .query);
+    try testing.expect(reply.query.position == null);
+}
+
+test "Terminal: delete the last row of a page with a tracked pin on it" {
+    const alloc = testing.allocator;
+    var t = try init(testing.io, alloc, .{
+        .rows = 5,
+        .cols = 20,
+        .max_scrollback_lines = 100,
+    });
+    defer t.deinit(alloc);
+
+    var stream = t.vtStream();
+    defer stream.deinit();
+    for (0..40) |i| {
+        var buf: [32]u8 = undefined;
+        const line = std.fmt.bufPrint(&buf, "line {d}", .{i}) catch unreachable;
+        stream.nextSlice(line);
+        stream.nextSlice("\r\n");
+    }
+    // Repeatedly put the cursor on the bottom scrollback line and delete it,
+    // walking the cursor down through the history across page boundaries.
+    for (0..30) |_| {
+        stream.nextSlice("\x1b[>-1;1$H");
+        stream.nextSlice("\x1b[>1$M");
+    }
+}
+
+test "Terminal: deleting several logical lines from a scrollback cursor" {
+    const alloc = testing.allocator;
+    var t = try init(testing.io, alloc, .{
+        .rows = 5,
+        .cols = 20,
+        .max_scrollback_lines = 100,
+    });
+    defer t.deinit(alloc);
+
+    var stream = t.vtStream();
+    defer stream.deinit();
+    for (0..30) |i| {
+        var buf: [32]u8 = undefined;
+        const line = std.fmt.bufPrint(&buf, "line {d}", .{i}) catch unreachable;
+        stream.nextSlice(line);
+        stream.nextSlice("\r\n");
+    }
+
+    // An editor that inserts a block of blank lines, prints into the first and
+    // deletes the unused blanks afterwards: the cursor is in the scrollback and
+    // each delete moves the rows below it, so the cached cursor row goes stale.
+    stream.nextSlice("\x1b[>-10;1$H");
+    stream.nextSlice("\x1b[>12$L");
+    stream.nextSlice("\x1b[>-22;1$H");
+    stream.nextSlice("printed line");
+    stream.nextSlice("\x1b[>-21;1$H");
+    stream.nextSlice("\x1b[>10$M");
+
+    const str = try t.screens.active.dumpStringAlloc(alloc, .{ .screen = .{} });
+    defer alloc.free(str);
+    try testing.expect(std.mem.indexOf(u8, str, "printed line") != null);
 }
