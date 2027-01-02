@@ -1986,32 +1986,13 @@ fn printWordWrap(self: *Terminal, c: u21) !bool {
     // Mark the current row as word-wrapped (and wrapped). Only if we're
     // at the real screen edge (matching the mark_wrap logic in printWrap).
     const mark_wrap = cursor.x == self.cols - 1;
+    const grow_at = if (mark_wrap) self.wrapGrowAt() else null;
     if (mark_wrap) {
         row.wrap = true;
         row.word_wrap = true;
     }
 
-    // Save semantic prompt state to extend to the next line.
-    const old_semantic = cursor.semantic_content;
-    const old_semantic_clear = cursor.semantic_content_clear_eol;
-
-    // Move to the next line (handles scrolling).
-    try self.index();
-    screen.cursorHorizontalAbsolute(left);
-
-    assert(cursor == &screen.cursor);
-
-    // Restore semantic prompt state and mark continuation.
-    cursor.semantic_content = old_semantic;
-    cursor.semantic_content_clear_eol = old_semantic_clear;
-    switch (old_semantic) {
-        .output, .input => {},
-        .prompt => cursor.page_row.semantic_prompt = .prompt_continuation,
-    }
-
-    if (mark_wrap) {
-        cursor.page_row.wrap_continuation = true;
-    }
+    try self.wrapNextRow(left, mark_wrap, grow_at);
 
     // Re-print the saved word on the new line. We print each codepoint
     // with its saved style. This reuses the print machinery so wide-char
@@ -2063,6 +2044,96 @@ fn printWordWrap(self: *Terminal, c: u21) !bool {
     return true;
 }
 
+/// The physical row to insert a continuation at when a soft wrap leaves
+/// the cursor on the last row of its logical line. Null when the next row
+/// already continues the line or the screen has no scrollback.
+fn wrapGrowAt(self: *Terminal) ?u32 {
+    const screen: *Screen = self.screens.active;
+    if (screen.no_scrollback) return null;
+    const at = screen.cursorScreenRow();
+    const line = screen.pages.logicalLineAt(at) catch return null;
+    if (line.end != at + 1) return null;
+    return line.end;
+}
+
+/// Advance the cursor to the row that receives text after a wrap.
+///
+/// When `grow_at` names the end of the current logical line and this is the
+/// primary buffer, insert a continuation row there and push the physical
+/// rows below down. Wrapping inside the active area drops the row pushed off
+/// the bottom so the screen stays anchored; a line at the bottom scrolls the
+/// screen up. Otherwise the ordinary index path moves into the next row.
+fn wrapNextRow(
+    self: *Terminal,
+    left: size.CellCountInt,
+    mark_wrap: bool,
+    grow_at: ?u32,
+) !void {
+    const screen: *Screen = self.screens.active;
+    const cursor: *Screen.Cursor = &screen.cursor;
+    const old_semantic = cursor.semantic_content;
+    const old_clear = cursor.semantic_content_clear_eol;
+
+    if (grow_at) |at| {
+        const cursor_row = screen.cursorScreenRow();
+        const in_active = cursor_row >= screen.pages.activeTopRow();
+        if (at < screen.pages.total_rows) {
+            try screen.pages.insertRow(.{ .screen = .{ .x = 0, .y = at } });
+            if (in_active) {
+                const bottom: u32 = @intCast(screen.pages.total_rows - 1);
+                screen.dropMarksInScreenRows(bottom, bottom + 1);
+                try screen.pages.deleteRow(.{ .screen = .{ .x = 0, .y = bottom } });
+                const last_index: u32 = @intCast(screen.pages.total_rows - 1);
+                if (screen.pages.pin(.{ .screen = .{ .x = 0, .y = last_index } })) |p| {
+                    const last_row = p.rowAndCell().row;
+                    if (last_row.wrap) {
+                        last_row.wrap = false;
+                        last_row.word_wrap = false;
+                    }
+                }
+            }
+        } else {
+            _ = try screen.pages.grow();
+        }
+
+        if (!cursor.page_pin.garbage) {
+            if (cursor.page_pin.down(1)) |new_pin| {
+                if (screen.pages.activeRowOfPin(new_pin)) |new_y| {
+                    screen.cursorAbsolute(left, new_y);
+                } else {
+                    screen.cursorReload();
+                }
+            } else {
+                screen.cursorReload();
+            }
+        } else {
+            screen.cursorReload();
+        }
+        cursor.pending_wrap = false;
+        cursor.semantic_content = old_semantic;
+        cursor.semantic_content_clear_eol = old_clear;
+        switch (old_semantic) {
+            .output, .input => {},
+            .prompt => cursor.page_row.semantic_prompt = .prompt_continuation,
+        }
+        cursor.page_row.wrap_continuation = true;
+        screen.pages.linesChanged();
+    } else {
+        try self.index();
+        screen.cursorHorizontalAbsolute(left);
+        cursor.semantic_content = old_semantic;
+        cursor.semantic_content_clear_eol = old_clear;
+        switch (old_semantic) {
+            .output, .input => {},
+            .prompt => cursor.page_row.semantic_prompt = .prompt_continuation,
+        }
+        if (mark_wrap) cursor.page_row.wrap_continuation = true;
+    }
+
+    assert(cursor == &self.screens.active.cursor);
+    screen.assertIntegrity();
+}
+
 fn printWrap(self: *Terminal, c: u21) !void {
     // If word wrap is enabled (and wraparound is on, which is implied —
     // printWrap is only called when wraparound is on), try to break at a
@@ -2076,40 +2147,9 @@ fn printWrap(self: *Terminal, c: u21) !void {
     // middle due to a right margin.
     const cursor: *Screen.Cursor = &self.screens.active.cursor;
     const mark_wrap = cursor.x == self.cols - 1;
+    const grow_at = if (mark_wrap) self.wrapGrowAt() else null;
     if (mark_wrap) cursor.page_row.wrap = true;
-
-    // Get the old semantic prompt so we can extend it to the next
-    // line. We need to do this before we index() because we may
-    // modify memory.
-    const old_semantic = cursor.semantic_content;
-    const old_semantic_clear = cursor.semantic_content_clear_eol;
-
-    // Move to the next line
-    try self.index();
-    self.screens.active.cursorHorizontalAbsolute(self.scrolling_region.left);
-
-    // Our pointer should never move
-    assert(cursor == &self.screens.active.cursor);
-
-    // We always reset our semantic prompt state
-    cursor.semantic_content = old_semantic;
-    cursor.semantic_content_clear_eol = old_semantic_clear;
-    switch (old_semantic) {
-        .output, .input => {},
-        .prompt => cursor.page_row.semantic_prompt = .prompt_continuation,
-    }
-
-    if (mark_wrap) {
-        const row = self.screens.active.cursor.page_row;
-        // Always mark the row as a continuation
-        row.wrap_continuation = true;
-    }
-
-    // Assure that our screen is consistent
-    self.screens.active.assertIntegrity();
-
-    // The wrap flag on the row just left ends its logical line.
-    self.screens.active.pages.linesChanged();
+    try self.wrapNextRow(self.scrolling_region.left, mark_wrap, grow_at);
 }
 
 /// Set the charset into the given slot.
@@ -11962,7 +12002,9 @@ test "Terminal: scrollDown preserves pending wrap" {
     {
         const str = try t.plainString(testing.allocator);
         defer testing.allocator.free(str);
-        try testing.expectEqualStrings("\n    A\n    B\nX   C", str);
+        // Wrapping the line holding "B" grows it into a continuation row,
+        // pushing "C" down one row.
+        try testing.expectEqualStrings("\n    A\n    B\nX\n    C", str);
     }
 }
 
@@ -19910,6 +19952,132 @@ test "Terminal: standard insert and delete lines move indexed marks" {
     try testing.expect(dd2.query.position == null);
     const ee2 = t2.markCommand(.{ .query = .{ .tag = "ee", .terminator = .st } });
     try testing.expectEqual(@as(i16, 3), ee2.query.position.?.line);
+}
+
+test "Terminal: wrapping an active logical line pushes rows below down" {
+    const alloc = testing.allocator;
+    var t = try init(testing.io, alloc, .{
+        .rows = 4,
+        .cols = 5,
+        .max_scrollback_lines = 100,
+    });
+    defer t.deinit(alloc);
+
+    var stream = t.vtStream();
+    defer stream.deinit();
+    stream.nextSlice("aa\r\nbb\r\ncc");
+    stream.nextSlice("\x1b]7502;S;bb;2;1\x1b\\");
+
+    // Add four characters after "aa": the row fills with "aabbb" and the
+    // final "b" wraps into a new continuation row, pushing "bb" and "cc"
+    // down; the blank bottom row is pushed off the screen.
+    stream.nextSlice("\x1b[1;3Hbbbb");
+    const str = try t.plainString(alloc);
+    defer alloc.free(str);
+    try testing.expectEqualStrings("aabbb\nb\nbb\ncc", str);
+
+    const bb = t.markCommand(.{ .query = .{ .tag = "bb", .terminator = .st } });
+    try testing.expectEqual(@as(i16, 2), bb.query.position.?.line);
+}
+
+test "Terminal: wrapping a scrollback logical line grows history" {
+    const alloc = testing.allocator;
+    var t = try init(testing.io, alloc, .{
+        .rows = 3,
+        .cols = 5,
+        .max_scrollback_lines = 100,
+    });
+    defer t.deinit(alloc);
+
+    var stream = t.vtStream();
+    defer stream.deinit();
+    stream.nextSlice("r0\r\nr1\r\nr2\r\nr3\r\nr4\r\nr5\r\nr6\r\nr7");
+    stream.nextSlice("\x1b]7502;S;r3;-1;1\x1b\\");
+
+    // Put the cursor after "r2" (`Pr = -2`) and print four characters: the
+    // line wraps into a new history row, pushing the rows below it down while
+    // the active viewport stays anchored to the same content.
+    stream.nextSlice("\x1b[>-2;3$Hxxxx");
+    const all = try t.screens.active.dumpStringAlloc(alloc, .{ .screen = .{} });
+    defer alloc.free(all);
+    try testing.expectEqualStrings("r0\nr1\nr2xxx\nx\nr3\nr4\nr5\nr6\nr7", all);
+    const viewport = try t.plainString(alloc);
+    defer alloc.free(viewport);
+    try testing.expectEqualStrings("r5\nr6\nr7", viewport);
+
+    const r3 = t.markCommand(.{ .query = .{ .tag = "r3", .terminator = .st } });
+    try testing.expectEqual(@as(i16, -1), r3.query.position.?.line);
+}
+
+test "Terminal: wrapping a bottom logical line scrolls the screen" {
+    const alloc = testing.allocator;
+    var t = try init(testing.io, alloc, .{
+        .rows = 3,
+        .cols = 5,
+        .max_scrollback_lines = 100,
+    });
+    defer t.deinit(alloc);
+
+    var stream = t.vtStream();
+    defer stream.deinit();
+    stream.nextSlice("r0\r\nr1\r\nr2");
+
+    // Put the cursor after "r2" on the bottom row and print four characters.
+    stream.nextSlice("\x1b[3;3Hxxxx");
+    const all = try t.screens.active.dumpStringAlloc(alloc, .{ .screen = .{} });
+    defer alloc.free(all);
+    try testing.expectEqualStrings("r0\nr1\nr2xxx\nx", all);
+    const viewport = try t.plainString(alloc);
+    defer alloc.free(viewport);
+    try testing.expectEqualStrings("r1\nr2xxx\nx", viewport);
+}
+
+test "Terminal: word wrap grows a logical line and pushes rows below down" {
+    const alloc = testing.allocator;
+    var t = try init(testing.io, alloc, .{
+        .rows = 4,
+        .cols = 5,
+        .max_scrollback_lines = 100,
+    });
+    defer t.deinit(alloc);
+    t.modes.set(.word_wrap, true);
+
+    var stream = t.vtStream();
+    defer stream.deinit();
+    stream.nextSlice("aa\r\nbb\r\ncc");
+
+    // Print " bbb" after "aa": "bb" wraps at the word boundary into a new
+    // continuation row of the first line and the rows below shift down.
+    stream.nextSlice("\x1b[1;3H bbb");
+    const str = try t.plainString(alloc);
+    defer alloc.free(str);
+    try testing.expectEqualStrings("aa \nbbb\nbb\ncc", str);
+
+    const line = try t.screens.active.pages.logicalLineAt(0);
+    try testing.expectEqual(@as(u32, 2), line.end);
+    const first = t.screens.active.pages.pin(.{ .screen = .{ .x = 0, .y = 0 } }).?;
+    try testing.expect(first.rowAndCell().row.wrap);
+    try testing.expect(first.rowAndCell().row.word_wrap);
+    const second = t.screens.active.pages.pin(.{ .screen = .{ .x = 0, .y = 1 } }).?;
+    try testing.expect(second.rowAndCell().row.wrap_continuation);
+}
+
+test "Terminal: alternate screen wraps conventionally without growing lines" {
+    const alloc = testing.allocator;
+    var t = try init(testing.io, alloc, .{
+        .rows = 3,
+        .cols = 5,
+        .max_scrollback_lines = 100,
+    });
+    defer t.deinit(alloc);
+
+    var stream = t.vtStream();
+    defer stream.deinit();
+    stream.nextSlice("\x1b[?1049h1234567");
+    const str = try t.plainString(alloc);
+    defer alloc.free(str);
+    try testing.expectEqualStrings("12345\n67", str);
+    try testing.expectEqual(@as(usize, 3), t.screens.active.pages.total_rows);
 }
 
 test "Terminal: indexed marks set, query and go in the scrollback" {
